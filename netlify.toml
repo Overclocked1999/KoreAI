@@ -1,0 +1,7 @@
+# Netlify builds the Next.js app with its official runtime; no publish
+# directory or extra plugin settings are needed.
+[build]
+  command = "npm run build"
+
+[build.environment]
+  NODE_VERSION = "22"

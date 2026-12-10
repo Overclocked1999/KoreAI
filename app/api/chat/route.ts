@@ -14,7 +14,8 @@ import { classifyText } from "@/lib/classify";
 import { autoCandidates, describeModel, parseModelKey, PROVIDER_NAMES, type ProviderId, type Tier } from "@/lib/catalog";
 import { healthStore, isModelGone } from "@/lib/health";
 import { clientIp, serverKeyLimiter } from "@/lib/ratelimit";
-import { getModels } from "@/lib/server/models";
+import { after } from "next/server";
+import { getModels, maybeProbe } from "@/lib/server/models";
 import { ApiError, buildChatRequest, extractErrorMessage, looksLikeKey, PROVIDERS, serverNvidiaKey } from "@/lib/server/providers";
 import { searchContext, webSearch, type SearchHit } from "@/lib/server/search";
 import { encodeEvent, fromAnthropic, fromOpenAI, SSEParser, ThinkSplitter, type StreamEvent } from "@/lib/stream";
@@ -83,6 +84,10 @@ export async function POST(req: Request) {
   let candidates: string[];
   if (isAuto) {
     const { models } = await getModels("nvidia", apiKey);
+    if (!clientKey) {
+      const probe = maybeProbe(apiKey, models);
+      if (probe) after(probe);
+    }
     candidates = autoCandidates(route.tier, models, needsVision);
     if (!candidates.length) return json({ error: "No NVIDIA model is answering right now. Pick another model or try again in a few minutes.", code: "no_model" }, 503, rateHeaders);
   } else {

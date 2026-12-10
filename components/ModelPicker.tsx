@@ -38,10 +38,13 @@ function HealthDot({ m }: { m: ModelInfo }) {
   if (m.provider !== "nvidia") return null;
   const map = { ok: "Healthy", slow: "Slow", unknown: "Not checked yet", down: "Not responding" } as const;
   const h = m.health ?? "unknown";
+  const tps = m.speed?.tps;
+  const wait = m.speed?.ttftMs;
+  const detail = [tps ? `${Math.round(tps)} tokens/s` : "", wait ? `first token after ${(wait / 1000).toFixed(1)} s` : ""].filter(Boolean).join(", ");
   return (
-    <span className="health" title={map[h]}>
+    <span className="health" title={detail ? `${map[h]}: ${detail}` : map[h]}>
       <span className={`dot dot-${h}`} />
-      <span className="health-text">{map[h]}</span>
+      <span className="health-text">{tps ? `${Math.round(tps)} tok/s` : map[h]}</span>
     </span>
   );
 }

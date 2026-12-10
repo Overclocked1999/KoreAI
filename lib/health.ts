@@ -51,6 +51,8 @@ export class HealthStore {
     const age = now - e.at;
     if (e.gone && age < GONE_FOR_MS) return "down";
     if (e.fails >= 2 && age < DOWN_FOR_MS) return "down";
+    // One recent failure or timeout: still offered, but treated as slow.
+    if (e.fails === 1 && age < DOWN_FOR_MS) return "slow";
     if (e.fails === 0 && ((e.lastMs !== undefined && e.lastMs > SLOW_MS) || (e.tps !== undefined && e.tps < SLOW_TPS))) return "slow";
     return e.fails === 0 ? "ok" : "unknown";
   }

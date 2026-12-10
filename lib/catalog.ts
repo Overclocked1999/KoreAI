@@ -47,16 +47,21 @@ export const KNOWN_NVIDIA: Record<string, Known> = {
   "nvidia/nemotron-3.5-lightning-30b-a3b": { name: "Nemotron 3.5 Lightning", maker: "NVIDIA", tags: ["fast"], thinkingSwitch: true },
   "nvidia/nemotron-3.5-bolt-e4b": { name: "Nemotron 3.5 Bolt", maker: "NVIDIA", tags: ["fast"], thinkingSwitch: true },
   "poolside/laguna-xs-2.1": { name: "Laguna XS 2.1", maker: "Poolside", tags: ["fast", "code"] },
+  "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning": { name: "Nemotron 3 Nano Omni", maker: "NVIDIA", tags: ["reasoning", "vision", "fast"], vision: true, thinkingSwitch: true },
   "google/gemma-3-12b-it": { name: "Gemma 3 12B", maker: "Google", tags: ["vision", "fast"], vision: true },
   "google/gemma-3-4b-it": { name: "Gemma 3 4B", maker: "Google", tags: ["vision", "fast"], vision: true },
 };
 
-/** Auto mode: models to try for each tier, best first. Only ones that exist and are healthy are used. */
+/**
+ * Auto mode's starting order per tier, best first. Measured speed overrides
+ * it: anything slow sinks below anything fast (see autoCandidates). The
+ * order reflects measurements on NVIDIA's free endpoints in December 2026.
+ */
 export const AUTO_PREFERENCE: Record<Tier | "vision", string[]> = {
-  light: ["nvidia/nemotron-3.5-lightning-30b-a3b", "z-ai/glm-5.3-flash", "thinkingmachines/inkling-2-mini", "nvidia/nemotron-3.5-bolt-e4b", "minimaxai/minimax-m3.1-flash"],
-  medium: ["z-ai/glm-5.3-flash", "mistralai/mistral-large-4-1t-a52b", "minimaxai/minimax-m3.1-flash", "nvidia/nemotron-3.5-lightning-30b-a3b", "thinkingmachines/inkling-2-small"],
-  heavy: ["moonshotai/kimi-k3.1-pro", "nvidia/nemotron-3-ultra-550b-a55b", "mistralai/mistral-large-4-1t-a52b", "z-ai/glm-5.3-flash"],
-  vision: ["moonshotai/kimi-k3.1-pro", "nvidia/nemotron-3.5-super-vl-120b-a12b", "google/gemma-3-12b-it", "google/gemma-3-4b-it"],
+  light: ["thinkingmachines/inkling-2-mini", "nvidia/nemotron-3.5-bolt-e4b", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning", "nvidia/nemotron-3.5-lightning-30b-a3b", "z-ai/glm-5.3-flash"],
+  medium: ["nvidia/nemotron-3.5-super-vl-120b-a12b", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning", "z-ai/glm-5.3-flash", "mistralai/mistral-large-4-1t-a52b", "minimaxai/minimax-m3.1-flash", "thinkingmachines/inkling-2-small"],
+  heavy: ["moonshotai/kimi-k3.1-pro", "nvidia/nemotron-3-ultra-550b-a55b", "stepfun-ai/step-5-preview", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning", "mistralai/mistral-large-4-1t-a52b"],
+  vision: ["nvidia/nemotron-3.5-super-vl-120b-a12b", "moonshotai/kimi-k3.1-pro", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning", "google/gemma-3-12b-it", "google/gemma-3-4b-it"],
 };
 
 /** Ids that are not chat models (embeddings, safety, speech, images, biology…). */
@@ -144,26 +149,42 @@ export function parseModelKey(key: string): { provider: ProviderId; id: string }
 }
 
 /**
- * Auto mode: pick candidates for a tier from what exists right now, skipping
- * models marked down. Falls back to any healthy chat model so Auto keeps
- * working when the curated ones disappear.
+ * Auto mode: candidates for a tier, best first.
+ *
+ * 1. Models marked down are skipped.
+ * 2. The tier's preferred models come first, then any other model that fits.
+ * 3. Measured speed decides over the list: every model that is slow (low
+ *    tokens per second, a long wait for the first token, or a recent
+ *    timeout) goes behind every model that is not. For Light, where speed
+ *    is the whole point, fast models are also sorted by measured speed.
  */
 export function autoCandidates(tier: Tier, available: ModelInfo[], needsVision: boolean, limit = 3): string[] {
-  const usable = available.filter((m) => m.provider === "nvidia" && m.health !== "down");
-  const ids = new Set(usable.map((m) => m.id));
+  const usable = available.filter((m) => m.provider === "nvidia" && m.health !== "down" && (!needsVision || m.vision));
+  const byId = new Map(usable.map((m) => [m.id, m]));
   const prefs = needsVision ? AUTO_PREFERENCE.vision : AUTO_PREFERENCE[tier];
-  const picked = prefs.filter((id) => ids.has(id));
-  if (picked.length < limit) {
-    const extra = usable
-      .filter((m) => !picked.includes(m.id) && (!needsVision || m.vision))
+  const ordered = [
+    ...prefs.filter((id) => byId.has(id)),
+    ...usable
+      .filter((m) => !prefs.includes(m.id))
       .sort((a, b) => score(b, tier) - score(a, tier))
-      .map((m) => m.id);
-    picked.push(...extra);
+      .map((m) => m.id),
+  ];
+  const isSlow = (id: string) => byId.get(id)!.health === "slow";
+  const fast = ordered.filter((id) => !isSlow(id));
+  if (tier === "light") {
+    const tps = (id: string) => byId.get(id)!.speed?.tps;
+    // Measured models by speed; unmeasured ones keep their place after them.
+    fast.sort((a, b) => {
+      const ta = tps(a);
+      const tb = tps(b);
+      if (ta !== undefined && tb !== undefined) return tb - ta;
+      if (ta !== undefined) return -1;
+      if (tb !== undefined) return 1;
+      return 0;
+    });
   }
-  // Within the chosen few, healthy-and-fast models first, slow ones last.
-  const chosen = picked.slice(0, limit);
-  const slow = new Set(usable.filter((m) => m.health === "slow").map((m) => m.id));
-  return [...chosen.filter((id) => !slow.has(id)), ...chosen.filter((id) => slow.has(id))];
+  const slow = ordered.filter(isSlow).sort((a, b) => (byId.get(b)!.speed?.tps ?? 0) - (byId.get(a)!.speed?.tps ?? 0));
+  return [...fast, ...slow].slice(0, limit);
 }
 
 function score(m: ModelInfo, tier: Tier): number {

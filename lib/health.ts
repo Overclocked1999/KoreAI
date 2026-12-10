@@ -9,17 +9,35 @@
 
 import type { Health } from "./catalog";
 
-type Entry = { fails: number; gone: boolean; lastMs?: number; at: number };
+type Entry = { fails: number; gone: boolean; lastMs?: number; tps?: number; at: number };
+
+export type Speed = { ttftMs?: number; tps?: number };
 
 export const DOWN_FOR_MS = 15 * 60 * 1000;
 export const GONE_FOR_MS = 60 * 60 * 1000;
 export const SLOW_MS = 8_000;
+/** Below this many tokens per second a model counts as slow. */
+export const SLOW_TPS = 15;
 
 export class HealthStore {
   private map = new Map<string, Entry>();
 
-  success(model: string, latencyMs?: number, now = Date.now()) {
-    this.map.set(model, { fails: 0, gone: false, lastMs: latencyMs, at: now });
+  success(model: string, latencyMs?: number, now = Date.now(), tps?: number) {
+    const prev = this.map.get(model);
+    this.map.set(model, { fails: 0, gone: false, lastMs: latencyMs ?? prev?.lastMs, tps: tps ?? prev?.tps, at: now });
+  }
+
+  /** Record measured output speed (tokens per second) after a reply finishes. */
+  speed(model: string, tps: number, now = Date.now()) {
+    const prev = this.map.get(model);
+    // Smooth a little so one odd reply doesn't flip the verdict.
+    const smoothed = prev?.tps !== undefined ? prev.tps * 0.4 + tps * 0.6 : tps;
+    this.map.set(model, { fails: 0, gone: false, lastMs: prev?.lastMs, tps: smoothed, at: now });
+  }
+
+  measured(model: string): Speed {
+    const e = this.map.get(model);
+    return e ? { ttftMs: e.lastMs, tps: e.tps } : {};
   }
 
   failure(model: string, opts: { gone?: boolean; hard?: boolean } = {}, now = Date.now()) {
@@ -33,7 +51,7 @@ export class HealthStore {
     const age = now - e.at;
     if (e.gone && age < GONE_FOR_MS) return "down";
     if (e.fails >= 2 && age < DOWN_FOR_MS) return "down";
-    if (e.fails === 0 && e.lastMs !== undefined && e.lastMs > SLOW_MS) return "slow";
+    if (e.fails === 0 && ((e.lastMs !== undefined && e.lastMs > SLOW_MS) || (e.tps !== undefined && e.tps < SLOW_TPS))) return "slow";
     return e.fails === 0 ? "ok" : "unknown";
   }
 

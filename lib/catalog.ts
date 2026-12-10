@@ -27,9 +27,11 @@ export type ModelInfo = {
   thinkingSwitch?: boolean;
   curated: boolean;
   health?: Health;
+  /** Measured on the server: time to first token and output tokens per second. */
+  speed?: { ttftMs?: number; tps?: number };
 };
 
-type Known = Omit<ModelInfo, "key" | "provider" | "id" | "curated" | "health" | "vision"> & { vision?: boolean };
+type Known = Omit<ModelInfo, "key" | "provider" | "id" | "curated" | "health" | "speed" | "vision"> & { vision?: boolean };
 
 /** Models we have names and tags for, in the order the picker shows them. */
 export const KNOWN_NVIDIA: Record<string, Known> = {

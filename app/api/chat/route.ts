@@ -137,6 +137,7 @@ export async function POST(req: Request) {
           searchNote,
           started,
           onFirstToken: (ms) => health.success(info.key, ms),
+          onDone: (tps) => health.speed(info.key, tps),
           headers: { ...rateHeaders, "X-Kore-Model": info.key, "X-Kore-Key": clientKey ? "own" : "server" },
         });
       }
@@ -177,6 +178,7 @@ type StreamOpts = {
   searchNote: string;
   started: number;
   onFirstToken: (ms: number) => void;
+  onDone: (tokensPerSecond: number) => void;
   headers: Record<string, string>;
 };
 
@@ -187,6 +189,9 @@ function streamReply(upstream: ReadableStream<Uint8Array>, o: StreamOpts): Respo
   const parser = new SSEParser();
   const think = new ThinkSplitter();
   let first = true;
+  let firstAt = 0;
+  let chars = 0;
+  let outTokens: number | undefined;
 
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
@@ -197,10 +202,15 @@ function streamReply(upstream: ReadableStream<Uint8Array>, o: StreamOpts): Respo
     async pull(controller) {
       const send = (events: StreamEvent[]) => {
         for (const e of events) {
-          if (first && (e.t === "text" || e.t === "reasoning")) {
-            first = false;
-            o.onFirstToken(Date.now() - o.started);
+          if (e.t === "text" || e.t === "reasoning") {
+            if (first) {
+              first = false;
+              firstAt = Date.now();
+              o.onFirstToken(firstAt - o.started);
+            }
+            chars += e.v.length;
           }
+          if (e.t === "usage" && e.out) outTokens = e.out;
           controller.enqueue(encoder.encode(encodeEvent(e)));
         }
       };
@@ -210,6 +220,9 @@ function streamReply(upstream: ReadableStream<Uint8Array>, o: StreamOpts): Respo
         for (const raw of raws) send(o.kind === "anthropic" ? fromAnthropic(raw) : fromOpenAI(raw, think));
         if (done) {
           send(think.flush());
+          const tokens = outTokens ?? Math.round(chars / 3.5);
+          // Only replies long enough to say something about speed.
+          if (firstAt && tokens >= 40) o.onDone((tokens * 1000) / Math.max(1, Date.now() - firstAt));
           controller.enqueue(encoder.encode(encodeEvent({ t: "done" })));
           controller.close();
         }

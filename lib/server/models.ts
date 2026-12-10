@@ -37,11 +37,12 @@ export async function getModels(provider: ProviderId, key: string): Promise<{ mo
   return { models: entry.models.map((m) => ({ ...m, health: health.status(m.key) })), live: entry.live };
 }
 
-/** Probe the curated NVIDIA models with the server key. Runs in the background. */
+/** Probe the NVIDIA models with the server key. Runs in the background. */
 export function maybeProbe(key: string, models: ModelInfo[]): Promise<void> | undefined {
   if (probing || Date.now() - lastProbe < PROBE_TTL || process.env.KORE_PROBE === "off") return;
   lastProbe = Date.now();
-  const targets = models.filter((m) => m.curated && m.provider === "nvidia");
+  // Every listed model, known ones first, capped so a long list can't flood the key.
+  const targets = models.filter((m) => m.provider === "nvidia").slice(0, 30);
   probing = Promise.all(targets.map((m) => probeOne(m, key))).then(
     () => {
       probing = null;

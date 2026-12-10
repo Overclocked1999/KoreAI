@@ -59,7 +59,7 @@ export const AUTO_PREFERENCE: Record<Tier | "vision", string[]> = {
 
 /** Ids that are not chat models (embeddings, safety, speech, images, biology…). */
 export const NOT_CHAT =
-  /embed|rerank|guard|safety|reward|retriev|clip|parse|ocr|riva|parakeet|canary|whisper|tts|flux|stable-diffusion|sdxl|cosmos|bge|arctic|neva|vila|paligemma|fuyu|kosmos|deplot|synthetic|topic-control|nemoretriever|molmim|esm|alphafold|diffdock|genmol|proteinmpnn|rfdiffusion|evo2|maxine|studiovoice|usdcode|usdsearch|dall-e|gpt-image|sora|moderation|transcribe|audio|realtime|search-preview|davinci|babbage|tts/i;
+  /embed|rerank|guard|safety|reward|retriev|clip|parse|ocr|riva|parakeet|canary|whisper|tts|flux|stable-diffusion|sdxl|cosmos|bge|arctic|neva|vila|paligemma|fuyu|kosmos|deplot|synthetic|topic-control|nemoretriever|molmim|esm|alphafold|diffdock|genmol|proteinmpnn|rfdiffusion|evo2|maxine|studiovoice|usdcode|usdsearch|dall-e|gpt-image|sora|moderation|transcribe|audio|realtime|search-preview|davinci|babbage|gliner|pii|ising|calibration|decider|classif|nemoguard|llamaguard|shieldgemma/i;
 
 const titleCase = (s: string) =>
   s

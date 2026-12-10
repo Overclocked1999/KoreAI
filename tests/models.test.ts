@@ -11,6 +11,8 @@ const live = [
   "nvidia/nv-embedqa-e5-v5",
   "nvidia/llama-3.1-nemoguard-8b-content-safety",
   "acme/brand-new-chat-model-70b",
+  "fastino/gliner2-pii",
+  "perplexity/pplx-decider-v1.3",
 ].map((id) => ({ id }));
 
 describe("buildCatalog", () => {
@@ -19,6 +21,8 @@ describe("buildCatalog", () => {
   it("drops embedding and safety models", () => {
     expect(cat.map((m) => m.id)).not.toContain("nvidia/nv-embedqa-e5-v5");
     expect(cat.map((m) => m.id)).not.toContain("nvidia/llama-3.1-nemoguard-8b-content-safety");
+    expect(cat.map((m) => m.id)).not.toContain("fastino/gliner2-pii");
+    expect(cat.map((m) => m.id)).not.toContain("perplexity/pplx-decider-v1.3");
   });
 
   it("lists known models first, in curated order, then unknown ones", () => {

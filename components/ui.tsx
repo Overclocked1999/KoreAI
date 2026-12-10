@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Icon, Logo } from "./icons";
 
 export async function copyText(text: string): Promise<boolean> {
   try {
@@ -40,7 +41,7 @@ export function timeAgo(ts: number): string {
 }
 
 /** Modal dialog with focus trap and Escape to close. */
-export function Dialog({ title, onClose, children, footer }: { title: string; onClose: () => void; children: ReactNode; footer?: ReactNode }) {
+export function Dialog({ title, onClose, children, footer, wide }: { title: string; onClose: () => void; children: ReactNode; footer?: ReactNode; wide?: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
   const closeRef = useRef(onClose);
   useEffect(() => {
@@ -76,11 +77,11 @@ export function Dialog({ title, onClose, children, footer }: { title: string; on
 
   return (
     <div className="overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="dialog" role="dialog" aria-modal="true" aria-label={title} ref={ref}>
+      <div className={`dialog${wide ? " wide" : ""}`} role="dialog" aria-modal="true" aria-label={title} ref={ref}>
         <div className="dialog-head">
           <strong>{title}</strong>
           <button className="icon-btn" onClick={onClose} aria-label="Close">
-            ✕
+            <Icon name="close" />
           </button>
         </div>
         <div className="dialog-body">{children}</div>
@@ -93,7 +94,7 @@ export function Dialog({ title, onClose, children, footer }: { title: string; on
 export type MenuItem = { label: string; onClick: () => void; danger?: boolean } | "divider";
 
 /** Small popover menu anchored to a trigger button. */
-export function Menu({ label, items, className = "" }: { label: ReactNode; items: MenuItem[]; className?: string }) {
+export function Menu({ label, items, className = "", ariaLabel = "More actions" }: { label: ReactNode; items: MenuItem[]; className?: string; ariaLabel?: string }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -109,7 +110,7 @@ export function Menu({ label, items, className = "" }: { label: ReactNode; items
   }, [open]);
   return (
     <div className={`menu ${className}`} ref={ref}>
-      <button className="menu-trigger" aria-haspopup="menu" aria-expanded={open} aria-label="More actions" onClick={(e) => { e.stopPropagation(); setOpen((v) => !v); }}>
+      <button className="menu-trigger" aria-haspopup="menu" aria-expanded={open} aria-label={ariaLabel} onClick={(e) => { e.stopPropagation(); setOpen((v) => !v); }}>
         {label}
       </button>
       {open && (
@@ -149,7 +150,7 @@ export function Toggle({ checked, onChange, label }: { checked: boolean; onChang
 export function LoadingShell() {
   return (
     <main className="app-shell loading-shell" aria-busy="true">
-      <div className="brand-mark big">K</div>
+      <div className="loading-logo"><Logo size={44} /></div>
     </main>
   );
 }

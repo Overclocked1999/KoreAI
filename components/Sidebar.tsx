@@ -1,179 +1,204 @@
 "use client";
 
 import { useMemo, useState } from "react";
+import type { Chat, Project } from "@/lib/types";
+import { Icon, Logo } from "./icons";
 import { Menu } from "./ui";
-import type { Chat, Project, Tab } from "@/lib/types";
 
-export type Status = { state: "checking" | "ready" | "nokey" | "error" | "offline"; label: string; detail?: string };
+export type ChatAction = "pin" | "rename" | "share" | "export-md" | "export-json" | "move" | "delete";
 
 type Props = {
-  open: boolean;
-  onToggle: () => void;
-  tab: Tab;
-  onTab: (t: Tab) => void;
   chats: Chat[];
   projects: Project[];
-  activeId: string;
-  projectFilter: string | null;
-  onProjectFilter: (id: string | null) => void;
-  memoryCount: number;
-  fileCount: number;
-  streamingChatId: string | null;
-  status: Status;
-  displayName: string;
+  activeId: string | null;
+  projectId: string | null;
+  usage: string | null;
+  open: boolean;
+  onClose: () => void;
+  onSelectChat: (id: string) => void;
   onNewChat: () => void;
-  onOpenChat: (id: string) => void;
-  onRename: (c: Chat) => void;
-  onMove: (c: Chat) => void;
-  onPatch: (id: string, patch: Partial<Chat>) => void;
-  onDelete: (c: Chat) => void;
-  onExport: (c: Chat) => void;
+  onSelectProject: (id: string | null) => void;
+  onNewProject: () => void;
+  onEditProject: (id: string) => void;
+  onChatAction: (id: string, action: ChatAction) => void;
+  onOpenSettings: () => void;
 };
 
-const NAV: [Tab, string, string][] = [
-  ["chat", "Chats", "◫"],
-  ["projects", "Projects", "▦"],
-  ["memory", "Memory", "◇"],
-  ["files", "Files", "▤"],
-  ["settings", "Settings", "⚙"],
-];
+const DAY = 86_400_000;
+
+function group(ts: number, now: number): string {
+  const start = new Date(now);
+  start.setHours(0, 0, 0, 0);
+  const t0 = start.getTime();
+  if (ts >= t0) return "Today";
+  if (ts >= t0 - DAY) return "Yesterday";
+  if (ts >= t0 - 7 * DAY) return "Previous 7 days";
+  if (ts >= t0 - 30 * DAY) return "Previous 30 days";
+  return "Older";
+}
+
+function snippet(chat: Chat, q: string): string | null {
+  const needle = q.toLowerCase();
+  for (const m of Object.values(chat.messages)) {
+    const i = m.content.toLowerCase().indexOf(needle);
+    if (i >= 0) {
+      const from = Math.max(0, i - 24);
+      return (from > 0 ? "…" : "") + m.content.slice(from, i + needle.length + 40).replace(/\s+/g, " ");
+    }
+  }
+  return null;
+}
 
 export function Sidebar(p: Props) {
-  const [search, setSearch] = useState("");
-  const [showArchived, setShowArchived] = useState(false);
-  const project = p.projects.find((x) => x.id === p.projectFilter);
+  const [query, setQuery] = useState("");
+  const [now] = useState(() => Date.now());
+  const q = query.trim();
 
-  const { pinned, recent, archived } = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    const match = (c: Chat) =>
-      (!p.projectFilter || c.projectId === p.projectFilter) &&
-      (!q || c.title.toLowerCase().includes(q) || c.messages.some((m) => m.content.toLowerCase().includes(q)));
-    const sorted = [...p.chats].sort((a, b) => b.updatedAt - a.updatedAt).filter(match);
-    return {
-      pinned: sorted.filter((c) => c.pinned && !c.archived),
-      recent: sorted.filter((c) => !c.pinned && !c.archived),
-      archived: sorted.filter((c) => c.archived),
-    };
-  }, [p.chats, p.projectFilter, search]);
+  const visible = useMemo(() => {
+    const list = p.chats.filter((c) => Object.keys(c.messages).length && (!p.projectId || c.projectId === p.projectId));
+    return list.sort((a, b) => b.updatedAt - a.updatedAt);
+  }, [p.chats, p.projectId]);
 
-  const row = (c: Chat) => {
-    const proj = p.projects.find((x) => x.id === c.projectId);
-    return (
-      <div key={c.id} className={`chat-row${c.id === p.activeId && p.tab === "chat" ? " selected" : ""}`}>
-        <button className="chat-open" onClick={() => p.onOpenChat(c.id)} title={c.title}>
-          <span className="chat-dot" style={proj ? { color: proj.color } : undefined}>
-            {p.streamingChatId === c.id ? <span className="mini-spin" /> : c.pinned ? "★" : proj ? "●" : "○"}
-          </span>
-          <span className="chat-title">{c.title}</span>
-        </button>
-        <Menu
-          label="•••"
-          className="row-more"
-          items={
-            c.archived
-              ? [
-                  { label: "Restore", onClick: () => p.onPatch(c.id, { archived: false }) },
-                  "divider",
-                  { label: "Delete permanently", danger: true, onClick: () => p.onDelete(c) },
-                ]
-              : [
-                  { label: c.pinned ? "Unpin" : "Pin to top", onClick: () => p.onPatch(c.id, { pinned: !c.pinned }) },
-                  { label: "Rename…", onClick: () => p.onRename(c) },
-                  { label: "Move to project…", onClick: () => p.onMove(c) },
-                  { label: "Export as Markdown", onClick: () => p.onExport(c) },
-                  { label: "Archive", onClick: () => p.onPatch(c.id, { archived: true, pinned: false }) },
-                  "divider",
-                  { label: "Delete", danger: true, onClick: () => p.onDelete(c) },
-                ]
-          }
-        />
-      </div>
-    );
-  };
+  const results = useMemo(() => {
+    if (!q) return null;
+    const needle = q.toLowerCase();
+    return p.chats
+      .filter((c) => Object.keys(c.messages).length)
+      .map((c) => ({ chat: c, hit: c.title.toLowerCase().includes(needle) ? null : snippet(c, q), title: c.title.toLowerCase().includes(needle) }))
+      .filter((r) => r.title || r.hit)
+      .sort((a, b) => b.chat.updatedAt - a.chat.updatedAt)
+      .slice(0, 40);
+  }, [p.chats, q]);
+
+  const groups = useMemo(() => {
+    const out: { label: string; chats: Chat[] }[] = [];
+    const pinned = visible.filter((c) => c.pinned);
+    if (pinned.length) out.push({ label: "Pinned", chats: pinned });
+    for (const c of visible.filter((c) => !c.pinned)) {
+      const label = group(c.updatedAt, now);
+      const last = out[out.length - 1];
+      if (last && last.label === label) last.chats.push(c);
+      else out.push({ label, chats: [c] });
+    }
+    return out;
+  }, [visible, now]);
+
+  const project = p.projects.find((x) => x.id === p.projectId);
+
+  const row = (c: Chat, sub?: string | null) => (
+    <div key={c.id} className={`chat-row${c.id === p.activeId ? " active" : ""}`}>
+      <button className="chat-link" onClick={() => p.onSelectChat(c.id)} title={c.title}>
+        <span className="chat-title">{c.title}</span>
+        {sub && <span className="chat-snippet">{sub}</span>}
+      </button>
+      <Menu
+        className="chat-menu"
+        ariaLabel={`Actions for ${c.title}`}
+        label={<Icon name="more" />}
+        items={[
+          { label: c.pinned ? "Unpin" : "Pin", onClick: () => p.onChatAction(c.id, "pin") },
+          { label: "Rename", onClick: () => p.onChatAction(c.id, "rename") },
+          { label: "Move to project", onClick: () => p.onChatAction(c.id, "move") },
+          { label: "Share link", onClick: () => p.onChatAction(c.id, "share") },
+          { label: "Export as Markdown", onClick: () => p.onChatAction(c.id, "export-md") },
+          { label: "Export as JSON", onClick: () => p.onChatAction(c.id, "export-json") },
+          "divider",
+          { label: "Delete", danger: true, onClick: () => p.onChatAction(c.id, "delete") },
+        ]}
+      />
+    </div>
+  );
 
   return (
-    <aside className={`sidebar${p.open ? "" : " collapsed"}`} aria-label="Sidebar">
-      <div className="brand-row">
-        <div className="brand-mark">K</div>
-        {p.open && (
-          <div className="brand-text">
-            <strong>KoreAI</strong>
-            <span className="brand-sub">AI workspace · v0.4</span>
-          </div>
-        )}
-        <button className="icon-btn collapse-btn" onClick={p.onToggle} aria-label={p.open ? "Collapse sidebar" : "Expand sidebar"} title="Toggle sidebar (Ctrl+B)">
-          {p.open ? "‹" : "›"}
-        </button>
-      </div>
-
-      <button className="new-chat" onClick={p.onNewChat} title="New chat (Ctrl+Shift+O)">
-        <span>＋</span>
-        {p.open && (
-          <>
-            New chat <kbd>Ctrl ⇧ O</kbd>
-          </>
-        )}
-      </button>
-
-      <nav className="nav">
-        {NAV.map(([id, label, icon]) => (
-          <button key={id} className={`nav-item${p.tab === id ? " active" : ""}`} onClick={() => p.onTab(id)} title={label}>
-            <span className="nav-icon">{icon}</span>
-            {p.open && <span>{label}</span>}
-            {p.open && id === "memory" && p.memoryCount > 0 && <em>{p.memoryCount}</em>}
-            {p.open && id === "files" && p.fileCount > 0 && <em>{p.fileCount}</em>}
-            {p.open && id === "projects" && p.projects.length > 0 && <em>{p.projects.length}</em>}
+    <>
+      <div className={`scrim${p.open ? " show" : ""}`} onClick={p.onClose} aria-hidden="true" />
+      <aside className={`sidebar${p.open ? " open" : ""}`} aria-label="Chats and projects">
+        <div className="brand">
+          <Logo />
+          <span>KoreAI</span>
+          <button className="icon-btn mobile-only" onClick={p.onClose} aria-label="Close sidebar">
+            <Icon name="close" />
           </button>
-        ))}
-      </nav>
-
-      {p.open && (
-        <div className="chat-list-wrap">
-          {project && (
-            <div className="filter-chip" style={{ borderColor: project.color }}>
-              <span style={{ color: project.color }}>●</span> {project.name}
-              <button onClick={() => p.onProjectFilter(null)} aria-label="Clear project filter">
-                ✕
-              </button>
-            </div>
-          )}
-          <div className="side-search">
-            <span>⌕</span>
-            <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search chats" aria-label="Search chats" />
-          </div>
-          <div className="chat-list">
-            {pinned.length > 0 && <div className="section-label">Pinned</div>}
-            {pinned.map(row)}
-            <div className="section-label">{project ? "In this project" : "Recent"}</div>
-            {recent.map(row)}
-            {!recent.length && !pinned.length && <div className="side-empty">{search ? "No chats match." : "No chats yet."}</div>}
-            {archived.length > 0 && (
-              <>
-                <button className="section-label archived-toggle" onClick={() => setShowArchived((v) => !v)} aria-expanded={showArchived}>
-                  {showArchived ? "▾" : "▸"} Archived ({archived.length})
-                </button>
-                {showArchived && archived.map(row)}
-              </>
-            )}
-          </div>
         </div>
-      )}
 
-      <div className="sidebar-bottom">
-        <button className={`status-pill s-${p.status.state}`} onClick={() => p.onTab("settings")} title={p.status.detail ?? p.status.label}>
-          <span className="status-dot" />
-          {p.open && <span>{p.status.label}</span>}
+        <button className="new-chat" onClick={p.onNewChat}>
+          <Icon name="plus" />
+          New chat
+          <kbd>Ctrl Shift O</kbd>
         </button>
-        {p.open && (
-          <div className="profile">
-            <span className="avatar">{(p.displayName.trim()[0] ?? "Y").toUpperCase()}</span>
-            <span>
-              <strong>{p.displayName.trim() || "You"}</strong>
-              <small>Stored in this browser</small>
-            </span>
+
+        <label className="side-search">
+          <Icon name="search" size={14} />
+          <span className="sr-only">Search chats</span>
+          <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search chats" onKeyDown={(e) => e.key === "Escape" && setQuery("")} />
+          {query && (
+            <button className="icon-btn tiny" onClick={() => setQuery("")} aria-label="Clear search">
+              <Icon name="close" size={12} />
+            </button>
+          )}
+        </label>
+
+        <div className="side-scroll">
+          {results ? (
+            <section>
+              <h2 className="side-label">{results.length ? `${results.length} result${results.length === 1 ? "" : "s"}` : "No chats match"}</h2>
+              {results.map((r) => row(r.chat, r.hit))}
+            </section>
+          ) : (
+            <>
+              <section>
+                <div className="side-label-row">
+                  <h2 className="side-label">Projects</h2>
+                  <button className="icon-btn tiny" onClick={p.onNewProject} aria-label="New project" title="New project">
+                    <Icon name="plus" size={13} />
+                  </button>
+                </div>
+                {p.projects.map((pr) => (
+                  <div key={pr.id} className={`project-row${pr.id === p.projectId ? " active" : ""}`}>
+                    <button className="project-link" onClick={() => p.onSelectProject(pr.id === p.projectId ? null : pr.id)} aria-pressed={pr.id === p.projectId}>
+                      <span className="project-dot" style={{ background: pr.color }} />
+                      <span className="chat-title">{pr.name}</span>
+                    </button>
+                    <button className="icon-btn tiny row-action" onClick={() => p.onEditProject(pr.id)} aria-label={`Edit ${pr.name}`}>
+                      <Icon name="edit" size={13} />
+                    </button>
+                  </div>
+                ))}
+                {!p.projects.length && (
+                  <button className="project-link muted" onClick={p.onNewProject}>
+                    <Icon name="folder" size={14} /> Create a project
+                  </button>
+                )}
+              </section>
+
+              {project && (
+                <div className="project-filter">
+                  Showing <b>{project.name}</b>
+                  <button onClick={() => p.onSelectProject(null)}>Show all</button>
+                </div>
+              )}
+
+              {groups.map((g) => (
+                <section key={g.label}>
+                  <h2 className="side-label">{g.label}</h2>
+                  {g.chats.map((c) => row(c))}
+                </section>
+              ))}
+              {!groups.length && <p className="side-empty">{project ? "No chats in this project yet." : "Your chats will appear here."}</p>}
+            </>
+          )}
+        </div>
+
+        <div className="side-foot">
+          <div className="side-foot-text">
+            <span>Chats stay in this browser</span>
+            {p.usage && <span className="muted">{p.usage}</span>}
           </div>
-        )}
-      </div>
-    </aside>
+          <button className="icon-btn" onClick={p.onOpenSettings} aria-label="Settings" title="Settings">
+            <Icon name="settings" />
+          </button>
+        </div>
+      </aside>
+    </>
   );
 }

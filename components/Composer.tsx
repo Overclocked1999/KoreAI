@@ -1,138 +1,172 @@
 "use client";
 
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { formatBytes, MAX_ATTACH_PER_MESSAGE } from "@/lib/files";
-import type { FileItem, Settings } from "@/lib/types";
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
+import { readAttachment } from "@/lib/client";
+import { uid } from "@/lib/tree";
+import type { Attachment } from "@/lib/types";
+import { Icon } from "./icons";
 
-export type Mode = "chat" | "build" | "review";
+export type ComposerHandle = { focus: () => void; setText: (t: string) => void; addFiles: (files: File[]) => void };
 
 type Props = {
-  value: string;
-  onChange: (v: string) => void;
-  mode: Mode;
-  onMode: (m: Mode) => void;
-  attachments: FileItem[];
-  onRemoveAttachment: (id: string) => void;
-  onPickFiles: (files: FileList | File[]) => void;
-  onSend: () => void;
+  streaming: boolean;
+  sendWith: "enter" | "ctrl-enter";
+  thinking: boolean;
+  search: boolean;
+  searchReady: boolean;
+  visionWarning: boolean;
+  onToggleThinking: () => void;
+  onToggleSearch: () => void;
+  onSend: (text: string, attachments: Attachment[]) => void;
   onStop: () => void;
-  busy: boolean;
-  sendWith: Settings["sendWith"];
-  focusSignal: number;
+  onError: (msg: string) => void;
 };
 
-const PLACEHOLDER: Record<Mode, string> = {
-  chat: "Message KoreAI…",
-  build: "Describe the app or change you want built…",
-  review: "Paste code or attach files to review…",
-};
+const MAX_FILES = 10;
 
-export function Composer(p: Props) {
-  const ref = useRef<HTMLTextAreaElement>(null);
-  const fileRef = useRef<HTMLInputElement>(null);
+export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, ref) {
+  const [text, setText] = useState("");
+  const [files, setFiles] = useState<Attachment[]>([]);
+  const [busy, setBusy] = useState(false);
   const [drag, setDrag] = useState(false);
+  const ta = useRef<HTMLTextAreaElement>(null);
+  const picker = useRef<HTMLInputElement>(null);
+
+  const addFiles = useCallback(
+    async (list: File[]) => {
+      if (!list.length) return;
+      setBusy(true);
+      const added: Attachment[] = [];
+      for (const f of list.slice(0, MAX_FILES)) {
+        try {
+          added.push(await readAttachment(f, uid()));
+        } catch (err) {
+          p.onError((err as Error).message);
+        }
+      }
+      setFiles((prev) => [...prev, ...added].slice(0, MAX_FILES));
+      setBusy(false);
+    },
+    [p],
+  );
+
+  useImperativeHandle(ref, () => ({ focus: () => ta.current?.focus(), setText: (t) => setText(t), addFiles: (f) => void addFiles(f) }), [addFiles]);
 
   useEffect(() => {
-    const el = ref.current;
+    const el = ta.current;
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 260)}px`;
-  }, [p.value]);
+    el.style.height = `${Math.min(el.scrollHeight, Math.round(window.innerHeight * 0.4))}px`;
+  }, [text]);
 
-  useEffect(() => {
-    ref.current?.focus();
-  }, [p.focusSignal]);
+  const canSend = !p.streaming && !busy && (text.trim().length > 0 || files.length > 0);
 
-  const canSend = !p.busy && (p.value.trim().length > 0 || p.attachments.length > 0);
-
-  const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
-    const ctrl = e.ctrlKey || e.metaKey;
-    const send = p.sendWith === "enter" ? !e.shiftKey && !ctrl : ctrl;
-    if (send) {
-      e.preventDefault();
-      if (canSend) p.onSend();
-    }
+  const send = () => {
+    if (!canSend) return;
+    p.onSend(text.trim(), files);
+    setText("");
+    setFiles([]);
   };
 
   return (
-    <div className="composer-area">
-      <div
-        className={`composer-shell${drag ? " drag" : ""}`}
-        onDragOver={(e) => {
-          if (e.dataTransfer.types.includes("Files")) {
+    <div
+      className={`composer${drag ? " drag" : ""}`}
+      onDragOver={(e) => {
+        if (e.dataTransfer.types.includes("Files")) {
+          e.preventDefault();
+          setDrag(true);
+        }
+      }}
+      onDragLeave={() => setDrag(false)}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDrag(false);
+        void addFiles([...e.dataTransfer.files]);
+      }}
+    >
+      {files.length > 0 && (
+        <div className="chips">
+          {files.map((f) => (
+            <span key={f.id} className="chip">
+              {f.kind === "image" ? (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img src={f.data} alt="" />
+              ) : (
+                <Icon name="file" size={14} />
+              )}
+              <span className="chip-name">{f.name}</span>
+              <button onClick={() => setFiles((l) => l.filter((x) => x.id !== f.id))} aria-label={`Remove ${f.name}`}>
+                <Icon name="close" size={11} />
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+      <label htmlFor="composer-input" className="sr-only">
+        Message
+      </label>
+      <textarea
+        id="composer-input"
+        ref={ta}
+        rows={1}
+        value={text}
+        placeholder={drag ? "Drop files to attach" : "Message KoreAI…"}
+        onChange={(e) => setText(e.target.value)}
+        onPaste={(e) => {
+          const imgs = [...e.clipboardData.files].filter((f) => f.type.startsWith("image/"));
+          if (imgs.length) {
             e.preventDefault();
-            setDrag(true);
+            void addFiles(imgs);
           }
         }}
-        onDragLeave={() => setDrag(false)}
-        onDrop={(e) => {
-          e.preventDefault();
-          setDrag(false);
-          if (e.dataTransfer.files.length) p.onPickFiles(e.dataTransfer.files);
+        onKeyDown={(e) => {
+          if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
+          const mod = e.ctrlKey || e.metaKey;
+          if ((p.sendWith === "enter" && !e.shiftKey && !mod) || (p.sendWith === "ctrl-enter" && mod)) {
+            e.preventDefault();
+            send();
+          }
         }}
-      >
-        <div className="composer-tools" role="tablist" aria-label="Mode">
-          {(["chat", "build", "review"] as Mode[]).map((m) => (
-            <button key={m} role="tab" aria-selected={p.mode === m} className={p.mode === m ? "tool-active" : ""} onClick={() => p.onMode(m)}>
-              {m[0].toUpperCase() + m.slice(1)}
-            </button>
-          ))}
-          <span className="composer-spacer" />
-          <button onClick={() => fileRef.current?.click()} disabled={p.attachments.length >= MAX_ATTACH_PER_MESSAGE} title="Attach text or code files (max 200 KB each)">
-            ＋ Attach
+      />
+      <div className="composer-bar">
+        <input
+          ref={picker}
+          type="file"
+          multiple
+          hidden
+          accept="image/*,.txt,.md,.csv,.json,.js,.ts,.tsx,.jsx,.py,.rs,.go,.java,.c,.h,.cpp,.cs,.rb,.php,.sh,.yaml,.yml,.toml,.html,.css,.sql,.xml,.log,.ini,.cfg,.conf,.env.example,.kt,.swift,.lua,.tf"
+          onChange={(e) => {
+            void addFiles([...(e.target.files ?? [])]);
+            e.target.value = "";
+          }}
+        />
+        <button className="bar-btn icon" onClick={() => picker.current?.click()} aria-label="Attach files" title="Attach images or text files">
+          <Icon name="attach" />
+        </button>
+        <button
+          className={`bar-btn${p.search ? " on" : ""}`}
+          onClick={p.onToggleSearch}
+          aria-pressed={p.search}
+          title={p.searchReady ? "Search the web before answering" : "Add a search key in Settings to use web search"}
+        >
+          <Icon name="globe" size={14} />
+          <span>Search</span>
+        </button>
+        <button className={`bar-btn${p.thinking ? " on" : ""}`} onClick={p.onToggleThinking} aria-pressed={p.thinking} title="Let reasoning models think before answering">
+          <Icon name="bulb" size={14} />
+          <span>Think</span>
+        </button>
+        {p.visionWarning && files.some((f) => f.kind === "image") && <span className="bar-note">This model may not read images</span>}
+        {p.streaming ? (
+          <button className="send stop" onClick={p.onStop} aria-label="Stop generating" title="Stop (Esc)">
+            <Icon name="stop" />
           </button>
-          <input
-            ref={fileRef}
-            type="file"
-            multiple
-            hidden
-            onChange={(e) => {
-              if (e.target.files?.length) p.onPickFiles(e.target.files);
-              e.target.value = "";
-            }}
-          />
-        </div>
-
-        {p.attachments.length > 0 && (
-          <div className="attach-row pending">
-            {p.attachments.map((f) => (
-              <span key={f.id} className="attach-chip">
-                ▤ {f.name} <small>{formatBytes(f.size)}</small>
-                <button onClick={() => p.onRemoveAttachment(f.id)} aria-label={`Remove ${f.name}`}>
-                  ✕
-                </button>
-              </span>
-            ))}
-          </div>
+        ) : (
+          <button className="send" onClick={send} disabled={!canSend} aria-label="Send message">
+            <Icon name="send" />
+          </button>
         )}
-
-        <textarea ref={ref} rows={1} value={p.value} onChange={(e) => p.onChange(e.target.value)} onKeyDown={onKey} placeholder={drag ? "Drop files to attach…" : PLACEHOLDER[p.mode]} aria-label="Message" />
-
-        <div className="composer-bottom">
-          <div className="composer-hints">
-            <span>
-              <kbd>{p.sendWith === "enter" ? "Enter" : "Ctrl+Enter"}</kbd> send
-            </span>
-            <span>
-              <kbd>{p.sendWith === "enter" ? "Shift+Enter" : "Enter"}</kbd> newline
-            </span>
-            <span>
-              <kbd>Ctrl+K</kbd> commands
-            </span>
-          </div>
-          {p.busy ? (
-            <button className="send stop" onClick={p.onStop} aria-label="Stop generating">
-              ■
-            </button>
-          ) : (
-            <button className="send" disabled={!canSend} onClick={p.onSend} aria-label="Send">
-              ↑
-            </button>
-          )}
-        </div>
       </div>
-      <div className="composer-disclaimer">KoreAI can make mistakes. Review generated code before running it.</div>
     </div>
   );
-}
+});

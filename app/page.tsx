@@ -3,7 +3,7 @@
 import dynamic from "next/dynamic";
 import { LoadingShell } from "@/components/ui";
 
-// The workspace lives in localStorage, so the app renders in the browser only.
+// Chats live in the browser (IndexedDB), so the app renders client-side only.
 const App = dynamic(() => import("@/components/App"), { ssr: false, loading: () => <LoadingShell /> });
 
 export default function Page() {

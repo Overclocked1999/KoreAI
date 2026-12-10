@@ -1,726 +1,674 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { CommandPalette, type Command } from "@/components/CommandPalette";
-import { Composer, type Mode } from "@/components/Composer";
-import { MessageItem } from "@/components/MessageItem";
-import { FilesPanel, MemoryPanel, ProjectEditor, ProjectsPanel, SettingsPanel } from "@/components/Panels";
-import { Sidebar, type Status } from "@/components/Sidebar";
-import { Dialog, LoadingShell, copyText, downloadText, slug } from "@/components/ui";
-import { buildApiMessages, buildSystemPrompt, ChatError, streamChat, titleFrom } from "@/lib/client";
-import { MAX_ATTACH_PER_MESSAGE, readTextFile } from "@/lib/files";
-import { emptyWorkspace, exportWorkspace, importWorkspace, uid } from "@/lib/storage";
-import type { Chat, FileItem, Message, ModelTier, Project, Tab } from "@/lib/types";
+import { artifactsOf, type Artifact } from "@/lib/artifacts";
+import { describeModel, parseModelKey, type ProviderId } from "@/lib/catalog";
+import { fetchModels, streamChat, systemPrompt, toApiMessages } from "@/lib/client";
+import { clearWorkspace } from "@/lib/db";
+import { encodeShare } from "@/lib/share";
+import { normalise } from "@/lib/storage";
+import type { StreamEvent } from "@/lib/stream";
+import { addMessage, branch, newChat, siblings, switchSibling, titleFrom, uid, updateMessage } from "@/lib/tree";
+import type { Attachment, Chat, Message, Project, Settings, Workspace } from "@/lib/types";
 import { useWorkspace } from "@/lib/useWorkspace";
+import { ArtifactPanel } from "./ArtifactPanel";
+import { Composer, type ComposerHandle } from "./Composer";
+import { CommandPalette, ImageViewer, MoveDialog, ProjectDialog, RenameDialog, ShareDialog, ShortcutsDialog, type Command } from "./Dialogs";
+import { Icon, Logo } from "./icons";
+import { MessageView } from "./MessageView";
+import { ModelPicker, type ModelLists } from "./ModelPicker";
+import { SettingsDialog } from "./SettingsDialog";
+import { Sidebar, type ChatAction } from "./Sidebar";
+import { downloadText, LoadingShell, Menu, slug } from "./ui";
 
-type ServerInfo = { serverKey: boolean; rateLimit: { limit: number; windowSeconds: number }; version: string };
-type Confirm = { title: string; body: string; label: string; danger?: boolean; run: () => void };
+type DialogState =
+  | { kind: "settings"; tab?: "general" | "keys" | "search" | "data" }
+  | { kind: "project"; id: string | null }
+  | { kind: "rename"; id: string }
+  | { kind: "move"; id: string }
+  | { kind: "share"; url: string; images: boolean }
+  | { kind: "image"; src: string }
+  | { kind: "palette" }
+  | { kind: "shortcuts" }
+  | null;
 
-const TIERS: { id: ModelTier; label: string; hint: string }[] = [
-  { id: "auto", label: "Auto", hint: "Picks a tier for each message" },
-  { id: "light", label: "Light", hint: "Fast answers to everyday questions" },
-  { id: "medium", label: "Medium", hint: "Coding and normal reasoning" },
-  { id: "heavy", label: "Heavy", hint: "Deep reasoning and large tasks" },
-];
+type Toast = { id: string; text: string; bad?: boolean; action?: { label: string; run: () => void } };
+type OpenArtifact = { chatId: string; msgId: string; title: string; lang: string; code: string; previewable: boolean };
 
-const STARTERS: [string, Mode, string][] = [
-  ["Build", "build", "Build a REST API in Go with JWT auth and Postgres, with tests"],
-  ["Debug", "chat", "Explain this error and find the root cause:\n\n"],
-  ["Review", "review", "Review this code for bugs, security issues and performance:\n\n"],
-  ["Explain", "chat", "Explain how TLS 1.3 mutual authentication works, step by step"],
+const SUGGESTIONS = [
+  { label: "Explain a concept", text: "Explain how TLS 1.3 handshakes work, step by step." },
+  { label: "Write code", text: "Write a Python script that checks which hosts in a list have working IPv6." },
+  { label: "Draw a diagram", text: "Draw a mermaid diagram of a CI/CD pipeline with build, test and deploy stages." },
+  { label: "Make a web page", text: "Make a single-file HTML page with a pomodoro timer, styled in a calm dark theme." },
 ];
 
 export default function App() {
-  const [toast, setToast] = useState("");
-  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const notify = useCallback((msg: string) => {
-    setToast(msg);
-    if (toastTimer.current) clearTimeout(toastTimer.current);
-    toastTimer.current = setTimeout(() => setToast(""), 2600);
-  }, []);
+  const { ws, update, updateChat, saveError } = useWorkspace();
+  if (!ws) return <LoadingShell />;
+  return <Shell ws={ws} update={update} updateChat={updateChat} saveError={saveError} />;
+}
 
-  const { ws, bytes, update, updateChat, updateMessage, createChat, deleteChat, setSettings, addFiles, saveProject } = useWorkspace(notify);
-  const wsRef = useRef(ws);
-  useEffect(() => {
-    wsRef.current = ws;
-  }, [ws]);
+function chatMarkdown(chat: Chat): string {
+  const lines = [`# ${chat.title}`, ""];
+  for (const m of branch(chat)) {
+    lines.push(m.role === "user" ? "**You**" : `**KoreAI${m.meta?.model ? ` (${m.meta.model})` : ""}**`, "", m.content || (m.error ? `_${m.error}_` : ""), "");
+  }
+  return lines.join("\n");
+}
 
-  const [tab, setTab] = useState<Tab>("chat");
-  const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth >= 860);
-  const [inspectorOpen, setInspectorOpen] = useState(false);
+function Shell({
+  ws,
+  update,
+  updateChat,
+  saveError,
+}: {
+  ws: Workspace;
+  update: (fn: (w: Workspace) => Workspace) => void;
+  updateChat: (id: string, fn: (c: Chat) => Chat) => void;
+  saveError: string | null;
+}) {
+  const settings = ws.settings;
+  const active = ws.chats.find((c) => c.id === ws.activeId) ?? null;
   const [projectFilter, setProjectFilter] = useState<string | null>(null);
-  const [input, setInput] = useState("");
-  const [mode, setMode] = useState<Mode>("chat");
-  const [pending, setPending] = useState<string[]>([]);
+  const [draftModel, setDraftModel] = useState(settings.defaultModel);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [sidebarHidden, setSidebarHidden] = useState(false);
+  const [dialog, setDialog] = useState<DialogState>(null);
+  const [artifact, setArtifact] = useState<OpenArtifact | null>(null);
   const [streaming, setStreaming] = useState<{ chatId: string; msgId: string } | null>(null);
-  const [server, setServer] = useState<ServerInfo | null>(null);
-  const [serverDown, setServerDown] = useState(false);
-  const [remaining, setRemaining] = useState<number | null>(null);
-  const [lastError, setLastError] = useState<string | null>(null);
-  const [paletteOpen, setPaletteOpen] = useState(false);
-  const [renaming, setRenaming] = useState<Chat | null>(null);
-  const [renameText, setRenameText] = useState("");
-  const [moving, setMoving] = useState<Chat | null>(null);
-  const [editingProject, setEditingProject] = useState<Project | "new" | null>(null);
-  const [confirm, setConfirm] = useState<Confirm | null>(null);
-  const [focusSignal, setFocusSignal] = useState(0);
+  const [lists, setLists] = useState<ModelLists>({});
+  const [serverKey, setServerKey] = useState(true);
+  const [search, setSearch] = useState(false);
+  const [toasts, setToasts] = useState<Toast[]>([]);
+  const [usage, setUsage] = useState<string | null>(null);
+  const [systemDark, setSystemDark] = useState(() => window.matchMedia("(prefers-color-scheme: dark)").matches);
   const abortRef = useRef<AbortController | null>(null);
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const stickRef = useRef(true);
+  const composer = useRef<ComposerHandle>(null);
+  const scroller = useRef<HTMLDivElement>(null);
+  const stick = useRef(true);
 
-  const active = ws.chats.find((c) => c.id === ws.activeId) ?? ws.chats[0];
-  const fileMap = useMemo(() => new Map(ws.files.map((f) => [f.id, f])), [ws.files]);
-  const pendingFiles = pending.map((id) => fileMap.get(id)).filter((f): f is FileItem => !!f);
-  const activeProject = ws.projects.find((p) => p.id === active?.projectId);
-  const busy = streaming !== null;
+  const dark = settings.theme === "system" ? systemDark : settings.theme === "dark";
+  const currentModel = active?.model ?? draftModel;
+  const project = ws.projects.find((p) => p.id === (active ? active.projectId : projectFilter)) ?? null;
+  const keyed = (Object.keys(settings.keys) as ProviderId[]).filter((k) => settings.keys[k] && k !== "nvidia");
 
-  /* ── server status ─────────────────────────────────────────── */
+  // ── theme ─────────────────────────────────────────
   useEffect(() => {
-    fetch("/api/status")
-      .then((r) => (r.ok ? r.json() : Promise.reject()))
-      .then((d: ServerInfo) => setServer(d))
-      .catch(() => setServerDown(true));
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const on = (e: MediaQueryListEvent) => setSystemDark(e.matches);
+    mq.addEventListener("change", on);
+    return () => mq.removeEventListener("change", on);
+  }, []);
+  useEffect(() => {
+    document.documentElement.dataset.theme = dark ? "dark" : "light";
+    try {
+      localStorage.setItem("koreai.theme", settings.theme);
+    } catch {
+      /* ignore */
+    }
+    document.querySelector('meta[name="theme-color"]')?.setAttribute("content", dark ? "#0f1115" : "#f7f7f5");
+  }, [dark, settings.theme]);
+
+  // ── toasts ────────────────────────────────────────
+  const toast = useCallback((text: string, opts: Omit<Toast, "id" | "text"> = {}) => {
+    const id = uid();
+    setToasts((t) => [...t.slice(-2), { id, text, ...opts }]);
+    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), opts.action ? 7000 : 4500);
   }, []);
 
-  const status: Status = useMemo(() => {
-    if (serverDown) return { state: "offline", label: "Server unreachable" };
-    if (!server) return { state: "checking", label: "Connecting…" };
-    if (lastError === "bad_key") return { state: "error", label: "API key rejected", detail: "Check your key in Settings" };
-    if (lastError === "network") return { state: "offline", label: "Connection lost" };
-    if (ws.settings.apiKey) return { state: "ready", label: "Your NVIDIA key" };
-    if (!server.serverKey) return { state: "nokey", label: "Add an API key", detail: "Open Settings → API key" };
-    if (lastError === "rate_limited" || remaining === 0) return { state: "error", label: "Demo limit reached", detail: "Add your own key for unlimited use" };
-    return { state: "ready", label: remaining !== null ? `Demo key · ${remaining} left` : "Demo key", detail: `${server.rateLimit.limit} messages per ${Math.round(server.rateLimit.windowSeconds / 60)} min` };
-  }, [server, serverDown, lastError, ws.settings.apiKey, remaining]);
-
-  /* ── scrolling ─────────────────────────────────────────────── */
-  const lastMsg = active?.messages[active.messages.length - 1];
-  const lastLen = (lastMsg?.content.length ?? 0) + (lastMsg?.reasoning?.length ?? 0);
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (el && stickRef.current) el.scrollTop = el.scrollHeight;
-  }, [active?.id, active?.messages.length, lastLen]);
-
-  useEffect(() => {
-    stickRef.current = true;
-  }, [active?.id]);
-
-  /* ── reply engine ──────────────────────────────────────────── */
-  const runReply = useCallback(
-    async (chatId: string, history: Message[], assistantId: string, tier: ModelTier, replyMode: Mode) => {
-      const w = wsRef.current;
-      const chat = w.chats.find((c) => c.id === chatId);
-      const project = w.projects.find((p) => p.id === chat?.projectId);
-      const system = buildSystemPrompt({ mode: replyMode, memories: w.memories, project, settings: w.settings });
-      const apiMessages = buildApiMessages(system, history, w.files);
-
-      const controller = new AbortController();
-      abortRef.current = controller;
-      setStreaming({ chatId, msgId: assistantId });
-      stickRef.current = true;
-
-      let latest = { text: "", reasoning: "" };
-      let frame = 0;
-      const paint = () => {
-        frame = 0;
-        const { text, reasoning } = latest;
-        updateMessage(chatId, assistantId, (m) => ({ ...m, content: text, reasoning: reasoning || undefined }));
-      };
-
-      try {
-        const result = await streamChat(
-          { messages: apiMessages, tier, thinking: w.settings.thinking, temperature: w.settings.temperature ?? undefined },
-          {
-            apiKey: w.settings.apiKey,
-            signal: controller.signal,
-            onMeta: (meta, left) => {
-              if (left !== undefined) setRemaining(left);
-              setLastError(null);
-              updateMessage(chatId, assistantId, (m) => ({ ...m, meta }));
-            },
-            onDelta: (text, reasoning) => {
-              latest = { text, reasoning };
-              if (!frame) frame = requestAnimationFrame(paint);
-            },
-          },
-        );
-        if (frame) cancelAnimationFrame(frame);
-        updateMessage(chatId, assistantId, (m) => ({ ...m, content: result.text, reasoning: result.reasoning || undefined, meta: result.meta }));
-      } catch (err) {
-        if (frame) cancelAnimationFrame(frame);
-        if ((err as Error).name === "AbortError") {
-          if (latest.text || latest.reasoning) {
-            updateMessage(chatId, assistantId, (m) => ({ ...m, content: latest.text, reasoning: latest.reasoning || undefined, stopped: true }));
-          } else {
-            updateChat(chatId, (c) => ({ ...c, messages: c.messages.filter((m) => m.id !== assistantId) }));
-          }
-        } else {
-          const e = err instanceof ChatError ? err : new ChatError(String((err as Error)?.message ?? err));
-          setLastError(e.code);
-          if (e.code === "rate_limited") setRemaining(0);
-          updateMessage(chatId, assistantId, (m) => ({ ...m, content: e.message, reasoning: undefined, error: true }));
-        }
-      } finally {
-        abortRef.current = null;
-        setStreaming(null);
-        updateChat(chatId, (c) => ({ ...c, updatedAt: Date.now() }));
-      }
-    },
-    [updateChat, updateMessage],
+  // ── models ────────────────────────────────────────
+  const fetchList = useCallback(
+    (p: ProviderId) =>
+      fetchModels(p, settings.keys[p])
+        .then((r) => {
+          setLists((l) => ({ ...l, [p]: r }));
+          if (p === "nvidia" && r.serverKey !== undefined) setServerKey(r.serverKey);
+        })
+        .catch((e) => setLists((l) => ({ ...l, [p]: { models: [], live: false, error: (e as Error).message } }))),
+    [settings.keys],
   );
-
-  const send = useCallback(() => {
-    const text = input.trim();
-    if ((!text && !pending.length) || busy || !active) return;
-    const userMsg: Message = { id: uid(), role: "user", content: text, createdAt: Date.now(), attachments: pending.length ? [...pending] : undefined };
-    const assistant: Message = { id: uid(), role: "assistant", content: "", createdAt: Date.now() };
-    const history = [...active.messages.filter((m) => !m.error), userMsg];
-    const firstName = pendingFiles[0]?.name;
-    updateChat(active.id, (c) => ({
-      ...c,
-      title: c.messages.length === 0 && c.title === "New conversation" ? titleFrom(text || `Files: ${firstName ?? "attachment"}`) : c.title,
-      updatedAt: Date.now(),
-      messages: [...c.messages.filter((m) => !m.error), userMsg, assistant],
-    }));
-    setInput("");
-    setPending([]);
-    void runReply(active.id, history, assistant.id, active.model, mode);
-  }, [input, pending, pendingFiles, busy, active, updateChat, runReply, mode]);
-
-  const regenerate = useCallback(() => {
-    if (busy || !active) return;
-    const msgs = active.messages;
-    let end = msgs.length;
-    while (end > 0 && msgs[end - 1].role === "assistant") end--;
-    const history = msgs.slice(0, end).filter((m) => !m.error);
-    if (!history.some((m) => m.role === "user")) return;
-    const assistant: Message = { id: uid(), role: "assistant", content: "", createdAt: Date.now() };
-    updateChat(active.id, (c) => ({ ...c, messages: [...c.messages.slice(0, end), assistant] }));
-    void runReply(active.id, history, assistant.id, active.model, mode);
-  }, [busy, active, updateChat, runReply, mode]);
-
-  const stop = useCallback(() => abortRef.current?.abort(), []);
-
-  /* ── files ─────────────────────────────────────────────────── */
-  const ingest = useCallback(
-    async (list: FileList | File[], attach: boolean) => {
-      const results = await Promise.all([...list].map(readTextFile));
-      const good = results.filter((r): r is Extract<typeof r, { ok: true }> => r.ok);
-      const bad = results.filter((r): r is Extract<typeof r, { ok: false }> => !r.ok);
-      if (bad.length) notify(bad.length === 1 ? bad[0].error : `${bad.length} files skipped (not text, or over 200 KB).`);
-      if (!good.length) return;
-      const created = addFiles(good.map(({ name, size, content }) => ({ name, size, content })));
-      if (attach) {
-        setPending((p) => {
-          const next = [...p, ...created.map((f) => f.id)].slice(0, MAX_ATTACH_PER_MESSAGE);
-          if (p.length + created.length > MAX_ATTACH_PER_MESSAGE) notify(`Up to ${MAX_ATTACH_PER_MESSAGE} files per message.`);
-          return next;
-        });
-      } else if (!bad.length) {
-        notify(`${good.length} file${good.length === 1 ? "" : "s"} uploaded`);
-      }
+  const loadList = useCallback(
+    (p: ProviderId) => {
+      setLists((l) => ({ ...l, [p]: "loading" }));
+      void fetchList(p);
     },
-    [addFiles, notify],
+    [fetchList],
   );
+  useEffect(() => {
+    // Load (and reload when the NVIDIA key changes).
+    void fetchList("nvidia");
+  }, [fetchList, settings.keys.nvidia]);
 
-  /* ── chat actions ──────────────────────────────────────────── */
-  const openChat = useCallback(
-    (id: string) => {
-      update((w) => ({ ...w, activeId: id }));
-      setTab("chat");
-      if (window.innerWidth < 860) setSidebarOpen(false);
-      setFocusSignal((n) => n + 1);
-    },
+  const nvidiaList = lists.nvidia && lists.nvidia !== "loading" ? lists.nvidia : null;
+  const needsKey = !serverKey && !settings.keys.nvidia && (currentModel === "auto" || currentModel.startsWith("nvidia:"));
+
+  // ── workspace helpers ─────────────────────────────
+  const setSettings = useCallback((patch: Partial<Settings>) => update((w) => ({ ...w, settings: { ...w.settings, ...patch } })), [update]);
+
+  const commitChat = useCallback(
+    (chat: Chat) =>
+      update((w) => ({
+        ...w,
+        chats: w.chats.some((c) => c.id === chat.id) ? w.chats.map((c) => (c.id === chat.id ? chat : c)) : [chat, ...w.chats],
+        activeId: chat.id,
+      })),
     [update],
   );
 
-  const newChatAction = useCallback(() => {
-    createChat(projectFilter ?? undefined);
-    setTab("chat");
-    setInput("");
-    setPending([]);
-    setMode("chat");
-    setFocusSignal((n) => n + 1);
-  }, [createChat, projectFilter]);
-
-  const exportChat = useCallback((c: Chat) => {
-    const body = c.messages
-      .filter((m) => !m.error)
-      .map((m) => `## ${m.role === "user" ? "You" : `KoreAI${m.meta?.model ? ` (${m.meta.model})` : ""}`}\n\n${m.content}`)
-      .join("\n\n");
-    downloadText(`${slug(c.title)}.md`, `# ${c.title}\n\n${body}\n`, "text/markdown");
-    notify("Chat exported");
-  }, [notify]);
-
-  const askDeleteChat = useCallback(
-    (c: Chat) =>
-      setConfirm({
-        title: "Delete conversation?",
-        body: `"${c.title}" will be removed permanently.`,
-        label: "Delete",
-        danger: true,
-        run: () => {
-          if (streaming?.chatId === c.id) abortRef.current?.abort();
-          deleteChat(c.id);
-          notify("Conversation deleted");
-        },
-      }),
-    [deleteChat, notify, streaming],
-  );
-
-  const remember = useCallback(
-    (text: string) => {
-      const clean = text.trim().slice(0, 500);
-      if (!clean) return;
-      update((w) => ({ ...w, memories: [{ id: uid(), text: clean, createdAt: Date.now() }, ...w.memories] }));
-      notify("Saved to memory");
+  const selectChat = useCallback(
+    (id: string | null) => {
+      update((w) => ({ ...w, activeId: id }));
+      setSidebarOpen(false);
+      stick.current = true;
+      if (artifact && artifact.chatId !== id) setArtifact(null);
+      setTimeout(() => composer.current?.focus(), 0);
     },
-    [update, notify],
+    [update, artifact],
   );
 
-  const copyLastReply = useCallback(async () => {
-    const last = [...(active?.messages ?? [])].reverse().find((m) => m.role === "assistant" && !m.error && m.content);
-    if (last && (await copyText(last.content))) notify("Last reply copied");
-  }, [active, notify]);
+  const newChatView = useCallback(() => {
+    update((w) => ({ ...w, activeId: null }));
+    setArtifact(null);
+    setSidebarOpen(false);
+    setTimeout(() => composer.current?.focus(), 0);
+  }, [update]);
 
-  /* ── keyboard shortcuts ────────────────────────────────────── */
-  const overlayOpen = paletteOpen || !!renaming || !!moving || !!editingProject || !!confirm;
+  // ── streaming ─────────────────────────────────────
+  const runReply = useCallback(
+    async (chat: Chat, parentId: string) => {
+      const asst: Message = { id: uid(), parentId, role: "assistant", content: "", createdAt: Date.now(), model: chat.model };
+      const withReply = addMessage(chat, asst);
+      commitChat(withReply);
+      const history = branch(withReply, parentId);
+      const proj = ws.projects.find((p) => p.id === chat.projectId);
+      const controller = new AbortController();
+      abortRef.current = controller;
+      setStreaming({ chatId: chat.id, msgId: asst.id });
+      stick.current = true;
+
+      const started = Date.now();
+      let content = "";
+      let reasoning = "";
+      let reasoningStart = 0;
+      let reasoningMs: number | undefined;
+      let firstTokenMs: number | undefined;
+      let sources: Message["sources"];
+      let meta: NonNullable<Message["meta"]> = {};
+      let error: string | undefined;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+
+      const flush = (final = false) => {
+        timer = null;
+        const patch: Partial<Message> = { content, reasoning: reasoning || undefined, sources, meta: { ...meta, firstTokenMs, reasoningMs, ...(final ? { totalMs: Date.now() - started } : {}) } };
+        if (error) patch.error = error;
+        updateChat(chat.id, (c) => updateMessage(c, asst.id, patch));
+      };
+      const schedule = () => {
+        if (!timer) timer = setTimeout(() => flush(), 50);
+      };
+
+      const onEvent = (e: StreamEvent) => {
+        if (e.t === "meta") meta = { ...meta, model: e.model, provider: e.provider, tier: e.tier, reason: e.reason };
+        else if (e.t === "reasoning") {
+          if (!reasoningStart) reasoningStart = Date.now();
+          reasoning += e.v;
+        } else if (e.t === "text") {
+          if (firstTokenMs === undefined) firstTokenMs = Date.now() - started;
+          if (reasoningStart && reasoningMs === undefined) reasoningMs = Date.now() - reasoningStart;
+          content += e.v;
+        } else if (e.t === "sources") sources = e.v;
+        else if (e.t === "usage") meta = { ...meta, outTokens: e.out ?? meta.outTokens };
+        else if (e.t === "error") {
+          if (e.v.startsWith("Search failed")) toast(e.v, { bad: true });
+          else error = e.v;
+        }
+        schedule();
+      };
+
+      try {
+        await streamChat(
+          { model: chat.model, messages: toApiMessages(history), system: systemPrompt(settings, proj), thinking: settings.thinking, search: search ? settings.searchProvider : null },
+          settings,
+          controller.signal,
+          {
+            onEvent,
+            onHeaders: (h) => {
+              const lim = h.get("X-RateLimit-Limit");
+              const rem = h.get("X-RateLimit-Remaining");
+              setUsage(h.get("X-Kore-Key") === "server" && lim && rem ? `Shared key: ${rem} of ${lim} left` : null);
+            },
+          },
+        );
+        if (!content && !error) error = reasoning ? "The model only produced reasoning and no answer. Try again or pick another model." : "The model returned an empty answer. Try again or pick another model.";
+      } catch (err) {
+        if (controller.signal.aborted) {
+          updateChat(chat.id, (c) => updateMessage(c, asst.id, { stopped: true }));
+        } else {
+          error = (err as Error).message || "Something went wrong.";
+          if ((err as { code?: string }).code === "no_key" || (err as { code?: string }).code === "bad_key") {
+            toast(error, { bad: true, action: { label: "Open settings", run: () => setDialog({ kind: "settings", tab: "keys" }) } });
+          }
+        }
+      } finally {
+        if (timer) clearTimeout(timer);
+        if (reasoningStart && reasoningMs === undefined) reasoningMs = Date.now() - reasoningStart;
+        flush(true);
+        abortRef.current = null;
+        setStreaming(null);
+      }
+    },
+    [commitChat, updateChat, ws.projects, settings, search, toast],
+  );
+
+  const send = useCallback(
+    (text: string, attachments: Attachment[]) => {
+      if (streaming) return;
+      if (needsKey) {
+        setDialog({ kind: "settings", tab: "keys" });
+        toast("Add your free NVIDIA key first. This deployment has no shared key.", { bad: true });
+        return;
+      }
+      const chat = active ?? newChat(draftModel, projectFilter ?? undefined);
+      const user: Message = { id: uid(), parentId: chat.leafId, role: "user", content: text, attachments: attachments.length ? attachments : undefined, createdAt: Date.now() };
+      let next = addMessage(chat, user);
+      if (!Object.keys(chat.messages).length) next = { ...next, title: titleFrom(text || attachments[0]?.name || "New chat") };
+      commitChat(next);
+      void runReply(next, user.id);
+    },
+    [streaming, needsKey, active, draftModel, projectFilter, commitChat, runReply, toast],
+  );
+
+  const stop = useCallback(() => abortRef.current?.abort(), []);
+
+  const onRegenerate = useCallback(
+    (id: string) => {
+      if (!active || streaming) return;
+      const m = active.messages[id];
+      if (m?.parentId) void runReply(active, m.parentId);
+    },
+    [active, streaming, runReply],
+  );
+
+  const onEdit = useCallback(
+    (id: string, text: string) => {
+      if (!active || streaming) return;
+      const old = active.messages[id];
+      if (!old) return;
+      const user: Message = { id: uid(), parentId: old.parentId, role: "user", content: text, attachments: old.attachments, createdAt: Date.now() };
+      const next = addMessage(active, user);
+      commitChat(next);
+      void runReply(next, user.id);
+    },
+    [active, streaming, commitChat, runReply],
+  );
+
+  const onSwitch = useCallback((id: string, dir: -1 | 1) => active && updateChat(active.id, (c) => switchSibling(c, id, dir)), [active, updateChat]);
+
+  const onBranch = useCallback(
+    (id: string) => {
+      if (!active) return;
+      const path = branch(active, id);
+      const chat: Chat = { ...newChat(active.model, active.projectId), title: `${active.title} (branch)`, messages: Object.fromEntries(path.map((m) => [m.id, m])), leafId: id };
+      commitChat(chat);
+      toast("Branched into a new chat.");
+    },
+    [active, commitChat, toast],
+  );
+
+  const onOpenArtifact = useCallback(
+    (msgId: string, a: Artifact) => {
+      if (!active) return;
+      setArtifact((cur) => (cur && cur.msgId === msgId && cur.title === a.title && cur.lang === a.lang ? null : { chatId: active.id, msgId, ...a }));
+    },
+    [active],
+  );
+
+  const onImage = useCallback((src: string) => setDialog({ kind: "image", src }), []);
+
+  const pickModel = useCallback(
+    (key: string) => {
+      setDraftModel(key);
+      setSettings({ defaultModel: key });
+      if (active) updateChat(active.id, (c) => ({ ...c, model: key }));
+    },
+    [active, setSettings, updateChat],
+  );
+
+  // ── chat actions ──────────────────────────────────
+  const shareChat = useCallback(
+    async (chat: Chat) => {
+      const path = branch(chat).filter((m) => m.content);
+      const fragment = await encodeShare({ v: 1, title: chat.title, messages: path.map((m) => ({ role: m.role, content: m.content, model: m.meta?.model })) });
+      setDialog({ kind: "share", url: `${location.origin}/share#${fragment}`, images: path.some((m) => m.attachments?.some((a) => a.kind === "image")) });
+    },
+    [],
+  );
+
+  const chatAction = useCallback(
+    (id: string, action: ChatAction) => {
+      const chat = ws.chats.find((c) => c.id === id);
+      if (!chat) return;
+      if (action === "pin") updateChat(id, (c) => ({ ...c, pinned: !c.pinned || undefined }));
+      if (action === "rename") setDialog({ kind: "rename", id });
+      if (action === "move") setDialog({ kind: "move", id });
+      if (action === "share") void shareChat(chat);
+      if (action === "export-md") downloadText(`${slug(chat.title)}.md`, chatMarkdown(chat), "text/markdown");
+      if (action === "export-json") downloadText(`${slug(chat.title)}.json`, JSON.stringify(chat, null, 2), "application/json");
+      if (action === "delete") {
+        if (streaming?.chatId === id) stop();
+        update((w) => ({ ...w, chats: w.chats.filter((c) => c.id !== id), activeId: w.activeId === id ? null : w.activeId }));
+        if (artifact?.chatId === id) setArtifact(null);
+        toast(`Deleted "${chat.title}".`, { action: { label: "Undo", run: () => update((w) => ({ ...w, chats: [chat, ...w.chats] })) } });
+      }
+    },
+    [ws.chats, updateChat, shareChat, streaming, stop, update, artifact, toast],
+  );
+
+  // ── keyboard ──────────────────────────────────────
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const mod = e.ctrlKey || e.metaKey;
       if (mod && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        setPaletteOpen((v) => !v);
+        setDialog((d) => (d?.kind === "palette" ? null : { kind: "palette" }));
       } else if (mod && e.shiftKey && e.key.toLowerCase() === "o") {
         e.preventDefault();
-        newChatAction();
-      } else if (mod && !e.shiftKey && e.key.toLowerCase() === "b") {
+        newChatView();
+      } else if (mod && e.shiftKey && e.key.toLowerCase() === "s") {
         e.preventDefault();
-        setSidebarOpen((v) => !v);
-      } else if (mod && e.shiftKey && (e.key === ";" || e.key === ":")) {
+        setSidebarHidden((v) => !v);
+      } else if (mod && e.key === "/") {
         e.preventDefault();
-        void copyLastReply();
-      } else if (e.key === "Escape" && busy && !overlayOpen) {
-        stop();
+        composer.current?.focus();
+      } else if (e.key === "Escape" && !dialog) {
+        if (abortRef.current) stop();
+        else if (artifact) setArtifact(null);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [newChatAction, copyLastReply, busy, overlayOpen, stop]);
+  }, [dialog, artifact, newChatView, stop]);
 
-  const commands: Command[] = useMemo(
-    () => [
-      { id: "new", label: "New chat", hint: "Ctrl ⇧ O", group: "Actions", run: newChatAction },
-      { id: "settings", label: "Open settings", group: "Actions", run: () => setTab("settings") },
-      { id: "key", label: "Set API key", group: "Actions", run: () => setTab("settings") },
-      { id: "files", label: "Open files", group: "Actions", run: () => setTab("files") },
-      { id: "memory", label: "Open memory", group: "Actions", run: () => setTab("memory") },
-      { id: "project", label: "New project", group: "Actions", run: () => setEditingProject("new") },
-      { id: "sidebar", label: "Toggle sidebar", hint: "Ctrl B", group: "Actions", run: () => setSidebarOpen((v) => !v) },
-      { id: "export", label: "Export current chat as Markdown", group: "Actions", run: () => active && exportChat(active) },
-      { id: "copy", label: "Copy last reply", hint: "Ctrl ⇧ ;", group: "Actions", run: () => void copyLastReply() },
-      ...TIERS.map((t) => ({ id: `tier-${t.id}`, label: `Use ${t.label} tier in this chat`, group: "Model", run: () => active && updateChat(active.id, (c) => ({ ...c, model: t.id })) })),
-      ...ws.projects.map((p) => ({ id: `proj-${p.id}`, label: `Show project: ${p.name}`, group: "Projects", run: () => { setProjectFilter(p.id); setTab("chat"); setSidebarOpen(true); } })),
-    ],
-    [newChatAction, active, exportChat, copyLastReply, updateChat, ws.projects],
-  );
+  // ── scrolling ─────────────────────────────────────
+  const visible = useMemo(() => (active ? branch(active) : []), [active]);
+  const lastContent = visible.length ? visible[visible.length - 1].content.length + (visible[visible.length - 1].reasoning?.length ?? 0) : 0;
+  useEffect(() => {
+    const el = scroller.current;
+    if (el && stick.current) el.scrollTop = el.scrollHeight;
+  }, [visible.length, lastContent, active?.id]);
 
-  /* ── settings actions ──────────────────────────────────────── */
-  const testKey = useCallback(async (key: string) => {
-    try {
-      const ctl = new AbortController();
-      const t = setTimeout(() => ctl.abort(), 30_000);
-      const r = await streamChat(
-        { messages: [{ role: "user", content: "Reply with the single word OK." }], tier: "light", thinking: false },
-        { apiKey: key, signal: ctl.signal, onMeta: () => {}, onDelta: () => {} },
-      );
-      clearTimeout(t);
-      return `✓ Key works. ${r.meta.model ?? "A model"} answered in ${((r.meta.totalMs ?? 0) / 1000).toFixed(1)}s.`;
-    } catch (err) {
-      return `✕ ${(err as Error).name === "AbortError" ? "No answer within 30 seconds." : (err as Error).message}`;
-    }
-  }, []);
+  // ── artifact (follows the live message) ───────────
+  const liveArtifact = useMemo<Artifact | null>(() => {
+    if (!artifact) return null;
+    const chat = ws.chats.find((c) => c.id === artifact.chatId);
+    const msg = chat?.messages[artifact.msgId];
+    const found = msg ? artifactsOf(msg.content).find((a) => a.title === artifact.title && a.lang === artifact.lang) : undefined;
+    return found ?? artifact;
+  }, [artifact, ws.chats]);
 
-  const doImport = useCallback(
-    async (f: File) => {
-      try {
-        const next = importWorkspace(await f.text(), wsRef.current);
-        setConfirm({
-          title: "Replace this workspace?",
-          body: `The backup has ${next.chats.length} chats, ${next.projects.length} projects, ${next.memories.length} memories and ${next.files.length} files. Everything currently in this browser will be replaced.`,
-          label: "Import",
-          run: () => {
-            update(() => next);
-            setProjectFilter(null);
-            setPending([]);
-            notify("Backup imported");
-          },
-        });
-      } catch (err) {
-        notify((err as Error).message || "Couldn't read that file.");
-      }
-    },
-    [update, notify],
-  );
+  const commands: Command[] = [
+    { id: "new", label: "New chat", hint: "Ctrl Shift O", icon: "plus", run: newChatView },
+    { id: "project", label: "New project", icon: "folder", run: () => setDialog({ kind: "project", id: null }) },
+    { id: "theme", label: dark ? "Switch to light theme" : "Switch to dark theme", icon: dark ? "sun" : "moon", run: () => setSettings({ theme: dark ? "light" : "dark" }) },
+    { id: "sidebar", label: sidebarHidden ? "Show sidebar" : "Hide sidebar", hint: "Ctrl Shift S", icon: "sidebar", run: () => setSidebarHidden((v) => !v) },
+    { id: "keys", label: "Add or change API keys", icon: "key", run: () => setDialog({ kind: "settings", tab: "keys" }) },
+    { id: "settings", label: "Settings", icon: "settings", run: () => setDialog({ kind: "settings" }) },
+    { id: "shortcuts", label: "Keyboard shortcuts", icon: "keyboard", run: () => setDialog({ kind: "shortcuts" }) },
+    ...(active
+      ? [
+          { id: "share", label: "Share this chat", icon: "share" as const, run: () => void shareChat(active) },
+          { id: "export", label: "Export this chat as Markdown", icon: "download" as const, run: () => chatAction(active.id, "export-md") },
+        ]
+      : []),
+  ];
 
-  if (!active) return <LoadingShell />;
-
-  const tierInfo = TIERS.find((t) => t.id === active.model) ?? TIERS[0];
-  const lastReplyMeta = [...active.messages].reverse().find((m) => m.role === "assistant" && m.meta)?.meta;
-  const isStreamingHere = streaming?.chatId === active.id;
-  const userInitial = (ws.settings.displayName.trim()[0] ?? "Y").toUpperCase();
+  const info = currentModel === "auto" ? null : parseModelKey(currentModel);
+  const visionWarning = !!info && !describeModel(info.provider, info.id).vision && !(nvidiaList?.models.find((m) => m.key === currentModel)?.vision ?? false);
+  const busy = !!streaming;
+  const dialogChat = dialog && (dialog.kind === "rename" || dialog.kind === "move") ? ws.chats.find((c) => c.id === dialog.id) : undefined;
 
   return (
-    <main className="app-shell">
-      {sidebarOpen && <div className="scrim" onClick={() => setSidebarOpen(false)} />}
+    <div className={`app${sidebarHidden ? " no-sidebar" : ""}${liveArtifact ? " with-artifact" : ""}`}>
       <Sidebar
-        open={sidebarOpen}
-        onToggle={() => setSidebarOpen((v) => !v)}
-        tab={tab}
-        onTab={(t) => { setTab(t); if (window.innerWidth < 860) setSidebarOpen(false); }}
         chats={ws.chats}
         projects={ws.projects}
-        activeId={active.id}
-        projectFilter={projectFilter}
-        onProjectFilter={setProjectFilter}
-        memoryCount={ws.memories.length}
-        fileCount={ws.files.length}
-        streamingChatId={streaming?.chatId ?? null}
-        status={status}
-        displayName={ws.settings.displayName}
-        onNewChat={newChatAction}
-        onOpenChat={openChat}
-        onRename={(c) => { setRenaming(c); setRenameText(c.title); }}
-        onMove={setMoving}
-        onPatch={(id, patch) => updateChat(id, (c) => ({ ...c, ...patch }))}
-        onDelete={askDeleteChat}
-        onExport={exportChat}
+        activeId={ws.activeId}
+        projectId={projectFilter}
+        usage={usage}
+        open={sidebarOpen}
+        onClose={() => setSidebarOpen(false)}
+        onSelectChat={selectChat}
+        onNewChat={newChatView}
+        onSelectProject={(id) => {
+          setProjectFilter(id);
+          if (id) newChatView();
+        }}
+        onNewProject={() => setDialog({ kind: "project", id: null })}
+        onEditProject={(id) => setDialog({ kind: "project", id })}
+        onChatAction={chatAction}
+        onOpenSettings={() => setDialog({ kind: "settings" })}
       />
 
-      <section className="workspace">
+      <main className="main">
         <header className="topbar">
-          <div className="crumbs">
-            <button className="icon-btn mobile-only" onClick={() => setSidebarOpen(true)} aria-label="Open sidebar">
-              ☰
-            </button>
-            {tab === "chat" ? (
-              <>
-                {activeProject && (
-                  <button className="crumb-project" style={{ color: activeProject.color }} onClick={() => setProjectFilter(activeProject.id)} title="Show this project's chats">
-                    {activeProject.name}
-                  </button>
-                )}
-                {activeProject && <span className="crumb-sep">/</span>}
-                <strong className="crumb-title">{active.title}</strong>
-              </>
-            ) : (
-              <strong>{tab[0].toUpperCase() + tab.slice(1)}</strong>
-            )}
-          </div>
-          <div className="top-actions">
-            {tab === "chat" && (
-              <label className="tier-select" title={tierInfo.hint}>
-                <span className="sr-only">Model tier</span>
-                <select value={active.model} onChange={(e) => updateChat(active.id, (c) => ({ ...c, model: e.target.value as ModelTier }))} aria-label="Model tier">
-                  {TIERS.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
-            {tab === "chat" && (
-              <button className={`icon-btn${inspectorOpen ? " on" : ""}`} onClick={() => setInspectorOpen((v) => !v)} title="Chat details" aria-label="Toggle chat details">
-                ▤
+          <button className="icon-btn mobile-only" onClick={() => setSidebarOpen(true)} aria-label="Open sidebar">
+            <Icon name="menu" />
+          </button>
+          <button className="icon-btn desktop-only" onClick={() => setSidebarHidden((v) => !v)} aria-label={sidebarHidden ? "Show sidebar" : "Hide sidebar"} title="Sidebar (Ctrl Shift S)">
+            <Icon name="sidebar" />
+          </button>
+          <ModelPicker value={currentModel} lists={lists} keyed={keyed} onChange={pickModel} onLoad={loadList} onAddProvider={() => setDialog({ kind: "settings", tab: "keys" })} />
+          {project && (
+            <span className="topbar-project">
+              in <b>{project.name}</b>
+            </span>
+          )}
+          <span className="spacer" />
+          {active && Object.keys(active.messages).length > 0 && (
+            <>
+              <button className="btn ghost small desktop-only" onClick={() => void shareChat(active)}>
+                <Icon name="share" size={14} /> Share
               </button>
-            )}
-            <button className="icon-btn" onClick={() => setPaletteOpen(true)} title="Commands (Ctrl+K)" aria-label="Open command palette">
-              ⌘
-            </button>
-          </div>
+              <Menu
+                className="topbar-menu"
+                ariaLabel="Chat actions"
+                label={<Icon name="more" />}
+                items={[
+                  { label: "Rename", onClick: () => chatAction(active.id, "rename") },
+                  { label: "Move to project", onClick: () => chatAction(active.id, "move") },
+                  { label: "Share link", onClick: () => chatAction(active.id, "share") },
+                  { label: "Export as Markdown", onClick: () => chatAction(active.id, "export-md") },
+                  { label: "Export as JSON", onClick: () => chatAction(active.id, "export-json") },
+                  "divider",
+                  { label: "Delete chat", danger: true, onClick: () => chatAction(active.id, "delete") },
+                ]}
+              />
+            </>
+          )}
         </header>
 
-        {tab === "chat" && (
-          <div className="chat-layout">
-            <div className="conversation">
-              <div
-                ref={scrollRef}
-                className="messages"
-                onScroll={(e) => {
-                  const el = e.currentTarget;
-                  stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-                }}
-              >
-                {active.messages.length === 0 ? (
-                  <div className="welcome">
-                    <div className="welcome-k">K</div>
-                    <h2>What are you working on?</h2>
-                    <p>Code, debug, review or research. KoreAI routes each message to the right model.</p>
-                    {status.state === "nokey" && (
-                      <button className="notice" onClick={() => setTab("settings")}>
-                        This server has no API key. Add your free NVIDIA key in Settings to start →
-                      </button>
-                    )}
-                    <div className="starter-grid">
-                      {STARTERS.map(([label, m, prompt]) => (
-                        <button key={label} onClick={() => { setMode(m); setInput(prompt); setFocusSignal((n) => n + 1); }}>
-                          <strong>{label}</strong>
-                          <span>{prompt.trim()}</span>
-                          <i>↗</i>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                ) : (
-                  <div className="message-list">
-                    {active.messages.map((m, i) => (
-                      <MessageItem
-                        key={m.id}
-                        message={m}
-                        streaming={isStreamingHere && streaming?.msgId === m.id}
-                        isLast={i === active.messages.length - 1}
-                        userInitial={userInitial}
-                        showReasoning={ws.settings.showReasoning}
-                        files={fileMap}
-                        onRegenerate={!busy && i === active.messages.length - 1 && m.role === "assistant" ? regenerate : undefined}
-                        onRemember={m.role === "user" ? remember : undefined}
-                        onOpenSettings={() => setTab("settings")}
-                      />
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              <Composer
-                value={input}
-                onChange={setInput}
-                mode={mode}
-                onMode={setMode}
-                attachments={pendingFiles}
-                onRemoveAttachment={(id) => setPending((p) => p.filter((x) => x !== id))}
-                onPickFiles={(f) => void ingest(f, true)}
-                onSend={send}
-                onStop={stop}
-                busy={busy}
-                sendWith={ws.settings.sendWith}
-                focusSignal={focusSignal}
-              />
-            </div>
-
-            {inspectorOpen && (
-              <aside className="inspector" aria-label="Chat details">
-                <div className="inspector-head">
-                  <strong>Chat details</strong>
-                  <button className="icon-btn" onClick={() => setInspectorOpen(false)} aria-label="Close details">
-                    ✕
-                  </button>
-                </div>
-                <div className="context-card">
-                  <span>Tier</span>
-                  <strong>{tierInfo.label}</strong>
-                  <small>{tierInfo.hint}</small>
-                </div>
-                {lastReplyMeta?.model && (
-                  <div className="context-card">
-                    <span>Last model</span>
-                    <strong className="mono">{lastReplyMeta.model}</strong>
-                    <small>
-                      {lastReplyMeta.tier} tier{lastReplyMeta.reason && lastReplyMeta.reason !== "manual" ? ` · auto: ${lastReplyMeta.reason}` : ""}
-                    </small>
-                  </div>
-                )}
-                <div className="context-row"><span>Messages</span><strong>{active.messages.length}</strong></div>
-                <div className="context-row"><span>Memories in context</span><strong>{ws.settings.memoryEnabled ? Math.min(ws.memories.length, 25) : "off"}</strong></div>
-                <div className="context-row"><span>Files in chat</span><strong>{new Set(active.messages.flatMap((m) => m.attachments ?? [])).size}</strong></div>
-                <div className="context-row"><span>Thinking</span><strong>{ws.settings.thinking ? "on" : "off"}</strong></div>
-                <div className="context-section">
-                  <div className="section-label">Project</div>
-                  <select className="wide-select" value={active.projectId ?? ""} onChange={(e) => updateChat(active.id, (c) => ({ ...c, projectId: e.target.value || undefined }))} aria-label="Project">
-                    <option value="">No project</option>
-                    {ws.projects.map((p) => (
-                      <option key={p.id} value={p.id}>{p.name}</option>
-                    ))}
-                  </select>
-                </div>
-                <div className="context-section">
-                  <div className="section-label">Conversation</div>
-                  <button className="wide-btn" onClick={() => { setRenaming(active); setRenameText(active.title); }}>Rename</button>
-                  <button className="wide-btn" onClick={() => updateChat(active.id, (c) => ({ ...c, pinned: !c.pinned }))}>{active.pinned ? "Unpin" : "Pin to top"}</button>
-                  <button className="wide-btn" onClick={() => exportChat(active)} disabled={!active.messages.length}>Export Markdown</button>
-                  <button className="wide-btn" onClick={() => { updateChat(active.id, (c) => ({ ...c, archived: true, pinned: false })); newChatAction(); notify("Chat archived. Find it under Archived in the sidebar."); }} disabled={!active.messages.length}>Archive</button>
-                  <button className="wide-btn danger" onClick={() => askDeleteChat(active)}>Delete</button>
-                </div>
-              </aside>
-            )}
-          </div>
-        )}
-
-        {tab === "memory" && (
-          <MemoryPanel
-            memories={ws.memories}
-            enabled={ws.settings.memoryEnabled}
-            onToggle={(v) => setSettings({ memoryEnabled: v })}
-            onAdd={remember}
-            onRemove={(id) => update((w) => ({ ...w, memories: w.memories.filter((m) => m.id !== id) }))}
-            onEdit={(id, text) => update((w) => ({ ...w, memories: w.memories.map((m) => (m.id === id ? { ...m, text } : m)) }))}
-          />
-        )}
-
-        {tab === "projects" && (
-          <ProjectsPanel
-            projects={ws.projects}
-            chats={ws.chats}
-            onNew={() => setEditingProject("new")}
-            onEdit={setEditingProject}
-            onOpen={(p) => { setProjectFilter(p.id); setTab("chat"); setSidebarOpen(true); }}
-            onNewChatIn={(p) => { setProjectFilter(p.id); createChat(p.id); setTab("chat"); setFocusSignal((n) => n + 1); }}
-            onDelete={(p) =>
-              setConfirm({
-                title: `Delete "${p.name}"?`,
-                body: "Its chats are kept and moved out of the project.",
-                label: "Delete project",
-                danger: true,
-                run: () => {
-                  update((w) => ({ ...w, projects: w.projects.filter((x) => x.id !== p.id), chats: w.chats.map((c) => (c.projectId === p.id ? { ...c, projectId: undefined } : c)) }));
-                  if (projectFilter === p.id) setProjectFilter(null);
-                },
-              })
-            }
-          />
-        )}
-
-        {tab === "files" && (
-          <FilesPanel
-            files={ws.files}
-            chats={ws.chats}
-            pendingIds={pending}
-            onUpload={(f) => void ingest(f, false)}
-            onAttach={(f) => {
-              setPending((p) => (p.includes(f.id) || p.length >= MAX_ATTACH_PER_MESSAGE ? p : [...p, f.id]));
-              setTab("chat");
-              setFocusSignal((n) => n + 1);
-              notify(`${f.name} attached to your next message`);
-            }}
-            onDelete={(f) =>
-              setConfirm({
-                title: `Delete ${f.name}?`,
-                body: "Chats that used it will show it as a deleted file, and it won't be sent as context again.",
-                label: "Delete file",
-                danger: true,
-                run: () => {
-                  update((w) => ({ ...w, files: w.files.filter((x) => x.id !== f.id) }));
-                  setPending((p) => p.filter((x) => x !== f.id));
-                },
-              })
-            }
-          />
-        )}
-
-        {tab === "settings" && (
-          <SettingsPanel
-            settings={ws.settings}
-            onChange={(patch) => { setSettings(patch); if ("apiKey" in patch) { setLastError(null); notify(patch.apiKey ? "API key saved" : "API key removed"); } }}
-            server={server}
-            remaining={remaining}
-            storageBytes={bytes}
-            counts={{ chats: ws.chats.filter((c) => c.messages.length).length, memories: ws.memories.length, projects: ws.projects.length, files: ws.files.length }}
-            onTestKey={testKey}
-            onExport={() => { downloadText(`koreai-backup-${new Date().toISOString().slice(0, 10)}.json`, exportWorkspace(ws), "application/json"); notify("Backup downloaded"); }}
-            onImport={(f) => void doImport(f)}
-            onClearAll={() =>
-              setConfirm({
-                title: "Delete everything?",
-                body: "All chats, projects, memories, files and settings in this browser will be erased. Export a backup first if you might need them.",
-                label: "Delete everything",
-                danger: true,
-                run: () => {
-                  abortRef.current?.abort();
-                  update(() => emptyWorkspace());
-                  setProjectFilter(null);
-                  setPending([]);
-                  setTab("chat");
-                  notify("Workspace cleared");
-                },
-              })
-            }
-          />
-        )}
-      </section>
-
-      {paletteOpen && <CommandPalette commands={commands} chats={ws.chats} onOpenChat={openChat} onClose={() => setPaletteOpen(false)} />}
-
-      {renaming && (
-        <Dialog
-          title="Rename conversation"
-          onClose={() => setRenaming(null)}
-          footer={
-            <>
-              <button onClick={() => setRenaming(null)}>Cancel</button>
-              <button className="primary-btn" disabled={!renameText.trim()} onClick={() => { updateChat(renaming.id, (c) => ({ ...c, title: renameText.trim().slice(0, 80) })); setRenaming(null); }}>
-                Rename
-              </button>
-            </>
-          }
+        <div
+          className="scroller"
+          ref={scroller}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+          }}
         >
-          <input
-            className="dialog-input"
-            value={renameText}
-            onChange={(e) => setRenameText(e.target.value)}
-            onKeyDown={(e) => { if (e.key === "Enter" && renameText.trim()) { updateChat(renaming.id, (c) => ({ ...c, title: renameText.trim().slice(0, 80) })); setRenaming(null); } }}
-            aria-label="Conversation title"
-            maxLength={80}
-          />
-        </Dialog>
-      )}
+          {visible.length === 0 ? (
+            <div className="welcome">
+              <Logo size={44} />
+              <h1>{project ? `New chat in ${project.name}` : "What can I help with?"}</h1>
+              {needsKey ? (
+                <p className="welcome-sub">
+                  Add a free NVIDIA key to start.{" "}
+                  <button className="link-btn" onClick={() => setDialog({ kind: "settings", tab: "keys" })}>
+                    Open settings
+                  </button>
+                </p>
+              ) : (
+                <p className="welcome-sub">Pick a model above or leave it on Auto. Chats stay in this browser.</p>
+              )}
+              <div className="suggestions">
+                {SUGGESTIONS.map((s) => (
+                  <button key={s.label} onClick={() => { composer.current?.setText(s.text); composer.current?.focus(); }}>
+                    <strong>{s.label}</strong>
+                    <span>{s.text}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <div className="thread">
+              {visible.map((m) => {
+                const sib = siblings(active!, m.id);
+                return (
+                  <MessageView
+                    key={m.id}
+                    msg={m}
+                    sibling={{ index: sib.index, count: sib.list.length }}
+                    streaming={streaming?.msgId === m.id}
+                    busy={busy}
+                    activeArtifact={liveArtifact && artifact?.msgId === m.id ? `${liveArtifact.title}|${liveArtifact.lang}` : null}
+                    onEdit={onEdit}
+                    onRegenerate={onRegenerate}
+                    onSwitch={onSwitch}
+                    onBranch={onBranch}
+                    onOpenArtifact={onOpenArtifact}
+                    onImage={onImage}
+                  />
+                );
+              })}
+            </div>
+          )}
+        </div>
 
-      {moving && (
-        <Dialog title="Move to project" onClose={() => setMoving(null)}>
-          <div className="move-list">
-            <button className={!moving.projectId ? "on" : ""} onClick={() => { updateChat(moving.id, (c) => ({ ...c, projectId: undefined })); setMoving(null); }}>
-              <span>○</span> No project
-            </button>
-            {ws.projects.map((p) => (
-              <button key={p.id} className={moving.projectId === p.id ? "on" : ""} onClick={() => { updateChat(moving.id, (c) => ({ ...c, projectId: p.id })); setMoving(null); notify(`Moved to ${p.name}`); }}>
-                <span style={{ color: p.color }}>●</span> {p.name}
-              </button>
-            ))}
-            <button className="dashed" onClick={() => { setMoving(null); setEditingProject("new"); }}>＋ New project…</button>
+        {saveError && (
+          <div className="save-error" role="alert">
+            <Icon name="warning" size={14} /> Couldn&apos;t save to this browser: {saveError}. Export a backup from Settings → Data.
           </div>
-        </Dialog>
+        )}
+        <div className="composer-wrap">
+          <Composer
+            ref={composer}
+            streaming={busy}
+            sendWith={settings.sendWith}
+            thinking={settings.thinking}
+            search={search}
+            searchReady={!!settings.searchKey}
+            visionWarning={visionWarning}
+            onToggleThinking={() => setSettings({ thinking: !settings.thinking })}
+            onToggleSearch={() => {
+              if (!search && !settings.searchKey) toast("Web search needs a Tavily or Brave key, unless this server has one.", { action: { label: "Add a key", run: () => setDialog({ kind: "settings", tab: "search" }) } });
+              setSearch((v) => !v);
+            }}
+            onSend={send}
+            onStop={stop}
+            onError={(m) => toast(m, { bad: true })}
+          />
+          <p className="disclaimer">Models make mistakes. Check important answers.</p>
+        </div>
+      </main>
+
+      {liveArtifact && artifact && (
+        <ArtifactPanel key={`${artifact.msgId}|${artifact.title}|${artifact.lang}`} artifact={liveArtifact} live={streaming?.msgId === artifact.msgId} dark={dark} onClose={() => setArtifact(null)} />
       )}
 
-      {editingProject && (
-        <ProjectEditor
-          project={editingProject === "new" ? undefined : editingProject}
-          onSave={(p) => { saveProject(p); notify(p.id ? "Project saved" : "Project created"); }}
-          onClose={() => setEditingProject(null)}
+      {dialog?.kind === "settings" && (
+        <SettingsDialog
+          settings={settings}
+          initialTab={dialog.tab}
+          serverKey={serverKey}
+          chatCount={ws.chats.filter((c) => Object.keys(c.messages).length).length}
+          onChange={setSettings}
+          onKeyChanged={(p) => setLists((l) => ({ ...l, [p]: undefined }))}
+          onExport={() => downloadText(`koreai-backup-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify({ ...ws, settings: { ...ws.settings, keys: {}, searchKey: "" } }, null, 2), "application/json")}
+          onImport={async (file) => {
+            try {
+              const incoming = normalise(JSON.parse(await file.text()));
+              update((w) => {
+                const ids = new Set(w.chats.map((c) => c.id));
+                const pids = new Set(w.projects.map((p) => p.id));
+                return { ...w, chats: [...w.chats, ...incoming.chats.filter((c) => !ids.has(c.id))], projects: [...w.projects, ...incoming.projects.filter((p) => !pids.has(p.id))] };
+              });
+              toast(`Imported ${incoming.chats.length} chats and ${incoming.projects.length} projects.`);
+            } catch {
+              toast("That file isn't a KoreAI backup.", { bad: true });
+            }
+          }}
+          onDeleteAll={() => {
+            stop();
+            setArtifact(null);
+            update((w) => ({ ...w, chats: [], projects: [], activeId: null }));
+            void clearWorkspace().catch(() => {});
+            toast("All chats deleted.");
+          }}
+          onClose={() => setDialog(null)}
         />
       )}
+      {dialog?.kind === "project" && (
+        <ProjectDialog
+          project={ws.projects.find((p) => p.id === dialog.id) ?? null}
+          onError={(m) => toast(m, { bad: true })}
+          onClose={() => setDialog(null)}
+          onSave={(p: Project) => {
+            update((w) => ({ ...w, projects: w.projects.some((x) => x.id === p.id) ? w.projects.map((x) => (x.id === p.id ? p : x)) : [...w.projects, p] }));
+            if (!dialog.id) {
+              setProjectFilter(p.id);
+              newChatView();
+            }
+            setDialog(null);
+          }}
+          onDelete={(id) => {
+            update((w) => ({ ...w, projects: w.projects.filter((p) => p.id !== id), chats: w.chats.map((c) => (c.projectId === id ? { ...c, projectId: undefined } : c)) }));
+            if (projectFilter === id) setProjectFilter(null);
+            setDialog(null);
+          }}
+        />
+      )}
+      {dialog?.kind === "rename" && dialogChat && (
+        <RenameDialog
+          title={dialogChat.title}
+          onClose={() => setDialog(null)}
+          onSave={(t) => {
+            updateChat(dialogChat.id, (c) => ({ ...c, title: t }));
+            setDialog(null);
+          }}
+        />
+      )}
+      {dialog?.kind === "move" && dialogChat && (
+        <MoveDialog
+          chat={dialogChat}
+          projects={ws.projects}
+          onClose={() => setDialog(null)}
+          onMove={(pid) => {
+            updateChat(dialogChat.id, (c) => ({ ...c, projectId: pid }));
+            setDialog(null);
+          }}
+        />
+      )}
+      {dialog?.kind === "share" && <ShareDialog url={dialog.url} images={dialog.images} onClose={() => setDialog(null)} />}
+      {dialog?.kind === "image" && <ImageViewer src={dialog.src} onClose={() => setDialog(null)} />}
+      {dialog?.kind === "palette" && <CommandPalette commands={commands} chats={ws.chats} onOpenChat={selectChat} onClose={() => setDialog(null)} />}
+      {dialog?.kind === "shortcuts" && <ShortcutsDialog onClose={() => setDialog(null)} />}
 
-      {confirm && (
-        <Dialog
-          title={confirm.title}
-          onClose={() => setConfirm(null)}
-          footer={
-            <>
-              <button onClick={() => setConfirm(null)}>Cancel</button>
-              <button className={confirm.danger ? "danger-btn solid" : "primary-btn"} onClick={() => { confirm.run(); setConfirm(null); }}>
-                {confirm.label}
+      <div className="toasts" role="status" aria-live="polite">
+        {toasts.map((t) => (
+          <div key={t.id} className={`toast${t.bad ? " bad" : ""}`}>
+            <span>{t.text}</span>
+            {t.action && (
+              <button
+                onClick={() => {
+                  t.action!.run();
+                  setToasts((l) => l.filter((x) => x.id !== t.id));
+                }}
+              >
+                {t.action.label}
               </button>
-            </>
-          }
-        >
-          <p className="dialog-text">{confirm.body}</p>
-        </Dialog>
-      )}
-
-      {toast && (
-        <div className="toast" role="status">
-          <span className="status-dot" /> {toast}
-        </div>
-      )}
-    </main>
+            )}
+          </div>
+        ))}
+      </div>
+    </div>
   );
 }
-

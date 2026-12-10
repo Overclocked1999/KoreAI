@@ -1,98 +1,66 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { emptyWorkspace, loadWorkspace, newChat, saveWorkspace, uid } from "./storage";
-import type { Chat, FileItem, Message, Project, Settings, Workspace } from "./types";
+import { loadWorkspace, saveWorkspace } from "./db";
+import type { Chat, Workspace } from "./types";
 
-/**
- * Workspace state with debounced persistence. Streaming updates many times a
- * second; writing the whole workspace to localStorage on every token was the
- * main source of lag in 0.3.x, so saves are coalesced and flushed on exit.
- */
-export function useWorkspace(onStorageError: (msg: string) => void) {
-  // Rendered client-only (see app/page.tsx), so storage can be read up front.
-  const [ws, setWs] = useState<Workspace>(() => (typeof window === "undefined" ? emptyWorkspace() : loadWorkspace()));
-  const [bytes, setBytes] = useState(0);
-  const latest = useRef(ws);
+/** The workspace, loaded from IndexedDB and saved back at most every 1.5 s. */
+export function useWorkspace() {
+  const [ws, setWs] = useState<Workspace | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const latest = useRef<Workspace | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const errorCb = useRef(onStorageError);
-  useEffect(() => {
-    errorCb.current = onStorageError;
-  }, [onStorageError]);
+  const lastSave = useRef(0);
 
-  const flush = useCallback(() => {
-    if (timer.current) clearTimeout(timer.current);
+  useEffect(() => {
+    let alive = true;
+    loadWorkspace().then((w) => alive && setWs(w));
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const flush = useCallback(async () => {
     timer.current = null;
-    const r = saveWorkspace(latest.current);
-    if (r.ok) setBytes(r.bytes);
-    else errorCb.current(r.error);
+    lastSave.current = Date.now();
+    if (!latest.current) return;
+    try {
+      await saveWorkspace(latest.current);
+      setSaveError(null);
+    } catch (err) {
+      setSaveError((err as Error)?.message || "Could not save to browser storage.");
+    }
   }, []);
 
   useEffect(() => {
+    if (!ws) return;
     latest.current = ws;
-    if (timer.current) clearTimeout(timer.current);
-    timer.current = setTimeout(flush, 400);
+    if (timer.current) return;
+    const wait = Math.max(0, 1500 - (Date.now() - lastSave.current));
+    timer.current = setTimeout(flush, wait);
   }, [ws, flush]);
 
   useEffect(() => {
-    const onHide = () => flush();
+    const onHide = () => {
+      if (timer.current) {
+        clearTimeout(timer.current);
+        void flush();
+      }
+    };
     window.addEventListener("pagehide", onHide);
-    window.addEventListener("beforeunload", onHide);
+    document.addEventListener("visibilitychange", onHide);
     return () => {
       window.removeEventListener("pagehide", onHide);
-      window.removeEventListener("beforeunload", onHide);
+      document.removeEventListener("visibilitychange", onHide);
     };
   }, [flush]);
 
-  const update = useCallback((fn: (w: Workspace) => Workspace) => setWs(fn), []);
+  const update = useCallback((fn: (w: Workspace) => Workspace) => setWs((w) => (w ? fn(w) : w)), []);
 
-  const updateChat = useCallback((id: string, fn: (c: Chat) => Chat) => {
-    setWs((w) => ({ ...w, chats: w.chats.map((c) => (c.id === id ? fn(c) : c)) }));
-  }, []);
+  const updateChat = useCallback(
+    (id: string, fn: (c: Chat) => Chat) => setWs((w) => (w ? { ...w, chats: w.chats.map((c) => (c.id === id ? fn(c) : c)) } : w)),
+    [],
+  );
 
-  const updateMessage = useCallback((chatId: string, msgId: string, fn: (m: Message) => Message) => {
-    setWs((w) => ({
-      ...w,
-      chats: w.chats.map((c) => (c.id === chatId ? { ...c, messages: c.messages.map((m) => (m.id === msgId ? fn(m) : m)) } : c)),
-    }));
-  }, []);
-
-  const createChat = useCallback((projectId?: string) => {
-    setWs((w) => {
-      // Reuse an untouched empty chat instead of piling up blanks.
-      const blank = w.chats.find((c) => !c.archived && c.messages.length === 0 && c.projectId === projectId);
-      if (blank) return { ...w, activeId: blank.id };
-      const c = newChat(w.settings.defaultTier, projectId);
-      return { ...w, chats: [c, ...w.chats], activeId: c.id };
-    });
-  }, []);
-
-  const deleteChat = useCallback((id: string) => {
-    setWs((w) => {
-      let chats = w.chats.filter((c) => c.id !== id);
-      if (!chats.some((c) => !c.archived)) chats = [newChat(w.settings.defaultTier), ...chats];
-      const activeId = w.activeId === id ? chats.find((c) => !c.archived)!.id : w.activeId;
-      return { ...w, chats, activeId };
-    });
-  }, []);
-
-  const setSettings = useCallback((patch: Partial<Settings>) => {
-    setWs((w) => ({ ...w, settings: { ...w.settings, ...patch } }));
-  }, []);
-
-  const addFiles = useCallback((items: Omit<FileItem, "id" | "createdAt">[]) => {
-    const created = items.map((f) => ({ ...f, id: uid(), createdAt: Date.now() }));
-    setWs((w) => ({ ...w, files: [...created, ...w.files] }));
-    return created;
-  }, []);
-
-  const saveProject = useCallback((p: Omit<Project, "id" | "createdAt"> & { id?: string }) => {
-    setWs((w) =>
-      p.id
-        ? { ...w, projects: w.projects.map((x) => (x.id === p.id ? { ...x, ...p, id: x.id } : x)) }
-        : { ...w, projects: [...w.projects, { ...p, id: uid(), createdAt: Date.now() }] },
-    );
-  }, []);
-
-  return { ws, bytes, update, updateChat, updateMessage, createChat, deleteChat, setSettings, addFiles, saveProject, flush };
+  return { ws, update, updateChat, saveError };
 }

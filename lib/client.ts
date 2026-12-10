@@ -1,146 +1,150 @@
-/** Browser side of /api/chat: builds the request and reads the stream. */
+/** Browser side of /api/chat and /api/models. */
 
-import { estimateTokens, parseSSE, type Usage } from "./sse";
-import { fileToContext } from "./files";
-import type { Chat, FileItem, Memory, Project, ReplyMeta, Settings } from "./types";
+import { parseModelKey, type ModelInfo, type ProviderId } from "./catalog";
+import { parseEvents, SSEParser, type StreamEvent } from "./stream";
+import type { Attachment, Message, Project, Settings } from "./types";
 
-export type ApiMessage = { role: "system" | "user" | "assistant"; content: string };
+export type OutMessage = { role: "user" | "assistant"; content: string; images?: string[] };
+
+const IMAGE_BUDGET = 3_200_000;
+
+/** Turn the visible branch into API messages: text files inlined, images kept for the newest messages that fit. */
+export function toApiMessages(history: Message[]): OutMessage[] {
+  let budget = IMAGE_BUDGET;
+  const out: OutMessage[] = [];
+  for (let i = history.length - 1; i >= 0; i--) {
+    const m = history[i];
+    if (m.role === "assistant" && (m.error || !m.content)) continue;
+    const files = (m.attachments ?? []).filter((a) => a.kind === "text");
+    const imgs = (m.attachments ?? []).filter((a) => a.kind === "image");
+    const kept: string[] = [];
+    let dropped = 0;
+    for (const img of imgs) {
+      if (img.data.length <= budget) {
+        kept.push(img.data);
+        budget -= img.data.length;
+      } else dropped++;
+    }
+    const fileText = files.map((f) => `<file name="${f.name}">\n${f.data}\n</file>`).join("\n\n");
+    const note = dropped ? `\n[${dropped} earlier image${dropped > 1 ? "s" : ""} not resent]` : "";
+    const content = [fileText, m.content].filter(Boolean).join("\n\n") + note;
+    out.unshift(kept.length ? { role: m.role, content, images: kept } : { role: m.role, content });
+  }
+  // Providers want user/assistant to alternate: merge any repeats left by skipped replies.
+  const merged: OutMessage[] = [];
+  for (const m of out) {
+    const prev = merged[merged.length - 1];
+    if (prev && prev.role === m.role) {
+      prev.content = `${prev.content}\n\n${m.content}`;
+      if (m.images) prev.images = [...(prev.images ?? []), ...m.images];
+    } else merged.push({ ...m });
+  }
+  while (merged.length && merged[0].role !== "user") merged.shift();
+  return merged;
+}
+
+export function systemPrompt(settings: Settings, project?: Project): string {
+  const now = new Date();
+  const parts = [
+    `You are KoreAI, a helpful assistant. Today is ${now.toDateString()}. Answer clearly and directly. Use Markdown. When you write a complete file or a longer program, put it in one fenced code block with its language, and put the file name as a comment on its first line (for example "# check_ipv6.py"). For diagrams use a mermaid code block; for a web page or visual, a single self-contained html code block.`,
+  ];
+  if (settings.instructions.trim()) parts.push(`About the user and how they like answers:\n${settings.instructions.trim()}`);
+  if (project) {
+    if (project.instructions.trim()) parts.push(`Project "${project.name}" instructions:\n${project.instructions.trim()}`);
+    if (project.files.length) parts.push(`Project files:\n\n${project.files.map((f) => `<file name="${f.name}">\n${f.data}\n</file>`).join("\n\n")}`);
+  }
+  return parts.join("\n\n");
+}
+
+export type StreamHandlers = {
+  onEvent: (e: StreamEvent) => void;
+  onHeaders?: (h: Headers) => void;
+};
 
 export class ChatError extends Error {
-  constructor(message: string, public code = "error", public status = 0) {
+  constructor(
+    message: string,
+    public code = "error",
+  ) {
     super(message);
   }
 }
 
-export function buildSystemPrompt(opts: { mode: "chat" | "build" | "review"; memories: Memory[]; project?: Project; settings: Settings }): string {
-  const parts = [
-    "You are KoreAI, a capable AI assistant for coding, research and everyday work.",
-    "Be direct and accurate. Use Markdown: headings for long answers, fenced code blocks with a language tag for code.",
-    "When asked for code, give complete, working code. Say so when you are unsure.",
-  ];
-  if (opts.mode === "build") parts.push("Mode: Build. The user wants an implementation. Plan briefly, then give concrete files and changes.");
-  if (opts.mode === "review") parts.push("Mode: Review. Find bugs, security issues, performance problems and maintainability concerns. Order findings by severity and cite the exact code.");
-  if (opts.project) {
-    parts.push(`Project: ${opts.project.name}${opts.project.description ? ` — ${opts.project.description}` : ""}`);
-    if (opts.project.instructions.trim()) parts.push(`Project instructions:\n${opts.project.instructions.trim()}`);
-  }
-  if (opts.settings.memoryEnabled && opts.memories.length) {
-    parts.push(`Things the user asked you to remember:\n${opts.memories.slice(0, 25).map((m) => `- ${m.text}`).join("\n")}`);
-  }
-  if (opts.settings.displayName.trim()) parts.push(`The user's name is ${opts.settings.displayName.trim()}.`);
-  return parts.join("\n\n");
+export function keyFor(model: string, settings: Settings): string | undefined {
+  const provider: ProviderId = model === "auto" ? "nvidia" : (parseModelKey(model)?.provider ?? "nvidia");
+  return settings.keys[provider] || undefined;
 }
-
-/** Chat history → API messages, expanding attachments into context. */
-export function buildApiMessages(system: string, history: Chat["messages"], files: FileItem[]): ApiMessage[] {
-  const byId = new Map(files.map((f) => [f.id, f]));
-  const out: ApiMessage[] = [{ role: "system", content: system }];
-  for (const m of history) {
-    if (m.error || (!m.content && !m.attachments?.length)) continue;
-    let content = m.content;
-    if (m.role === "user" && m.attachments?.length) {
-      const blocks = m.attachments.map((id) => {
-        const f = byId.get(id);
-        return f ? fileToContext(f) : "[An attached file was deleted from the workspace.]";
-      });
-      content = `${content}\n\n${blocks.join("\n\n")}`.trim();
-    }
-    out.push({ role: m.role, content });
-  }
-  return out;
-}
-
-export type StreamHandlers = {
-  onMeta: (meta: ReplyMeta, remaining?: number) => void;
-  onDelta: (text: string, reasoning: string) => void;
-};
 
 export async function streamChat(
-  body: { messages: ApiMessage[]; tier: string; thinking: boolean; temperature?: number },
-  opts: { apiKey?: string; signal: AbortSignal } & StreamHandlers,
-): Promise<{ text: string; reasoning: string; meta: ReplyMeta }> {
-  const started = performance.now();
+  body: { model: string; messages: OutMessage[]; system: string; thinking: boolean; search: "tavily" | "brave" | null },
+  settings: Settings,
+  signal: AbortSignal,
+  h: StreamHandlers,
+): Promise<void> {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
-  if (opts.apiKey?.trim()) headers["x-kore-key"] = opts.apiKey.trim();
+  const key = keyFor(body.model, settings);
+  if (key) headers["x-kore-key"] = key;
+  if (body.search && settings.searchKey) headers["x-kore-search-key"] = settings.searchKey;
 
-  let res: Response;
-  try {
-    res = await fetch("/api/chat", { method: "POST", headers, body: JSON.stringify(body), signal: opts.signal });
-  } catch (err) {
-    if ((err as Error).name === "AbortError") throw err;
-    throw new ChatError("Couldn't reach the KoreAI server. Check your connection.", "network");
-  }
-
-  if (!res.ok) {
-    let message = `Request failed (HTTP ${res.status}).`;
+  const res = await fetch("/api/chat", { method: "POST", headers, body: JSON.stringify(body), signal });
+  h.onHeaders?.(res.headers);
+  if (!res.ok || !res.body) {
+    let msg = `Request failed (HTTP ${res.status}).`;
     let code = "error";
     try {
-      const data = await res.json();
-      if (data?.error) message = String(data.error);
-      if (data?.code) code = String(data.code);
+      const j = await res.json();
+      msg = j.error ?? msg;
+      code = j.code ?? code;
     } catch {
       /* not JSON */
     }
-    throw new ChatError(message, code, res.status);
+    throw new ChatError(msg, code);
   }
-  if (!res.body) throw new ChatError("The server returned no stream.", "empty");
-
-  const meta: ReplyMeta = {
-    model: res.headers.get("x-kore-model") ?? undefined,
-    tier: res.headers.get("x-kore-tier") ?? undefined,
-    reason: res.headers.get("x-kore-reason") ?? undefined,
-    key: (res.headers.get("x-kore-key") as ReplyMeta["key"]) ?? undefined,
-  };
-  const remainingHeader = res.headers.get("x-ratelimit-remaining");
-  opts.onMeta(meta, remainingHeader ? Number(remainingHeader) : undefined);
-
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
-  let buffer = "";
-  let text = "";
-  let reasoning = "";
-  let usage: Usage | undefined;
-
-  const consume = (chunk: string) => {
-    const parsed = parseSSE(chunk);
-    buffer = parsed.rest;
-    if (parsed.error) throw new ChatError(parsed.error, "stream_error");
-    if (parsed.usage) usage = parsed.usage;
-    const t = parsed.tokens.join("");
-    const r = parsed.reasoning.join("");
-    if (t || r) {
-      if (meta.firstTokenMs === undefined) meta.firstTokenMs = Math.round(performance.now() - started);
-      text += t;
-      reasoning += r;
-      opts.onDelta(text, reasoning);
+  const parser = new SSEParser();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) {
+      for (const e of parseEvents(parser, "\n\n")) h.onEvent(e);
+      break;
     }
-  };
-
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    consume(buffer + decoder.decode(value, { stream: true }));
+    for (const e of parseEvents(parser, decoder.decode(value, { stream: true }))) h.onEvent(e);
   }
-  consume(buffer + decoder.decode() + "\n");
-
-  meta.totalMs = Math.round(performance.now() - started);
-  if (usage?.completionTokens) {
-    meta.tokens = usage.completionTokens;
-  } else if (text || reasoning) {
-    meta.tokens = estimateTokens(text + reasoning);
-    meta.tokensEstimated = true;
-  }
-  if (!text && !reasoning) throw new ChatError("The model returned an empty response. Try again or pick another tier.", "empty");
-  return { text, reasoning, meta };
 }
 
-export function tokensPerSecond(meta?: ReplyMeta): number | undefined {
-  if (!meta?.tokens || !meta.totalMs) return undefined;
-  const streamMs = meta.totalMs - (meta.firstTokenMs ?? 0);
-  return streamMs > 200 ? Math.round((meta.tokens / streamMs) * 1000) : undefined;
+export type ModelList = { models: ModelInfo[]; live: boolean; serverKey?: boolean; error?: string; code?: string };
+
+export async function fetchModels(provider: ProviderId, key?: string): Promise<ModelList> {
+  const res = await fetch(`/api/models?provider=${provider}`, { headers: key ? { "x-kore-key": key } : {} });
+  const j = await res.json().catch(() => ({}));
+  if (!res.ok) return { models: [], live: false, error: j.error ?? `HTTP ${res.status}`, code: j.code };
+  return { models: j.models ?? [], live: !!j.live, serverKey: j.serverKey, error: j.error, code: j.code };
 }
 
-export function titleFrom(text: string): string {
-  const clean = text.replace(/```[\s\S]*?```/g, " ").replace(/\s+/g, " ").trim();
-  return clean.length > 48 ? `${clean.slice(0, 48).trimEnd()}…` : clean || "New conversation";
+/** Read a picked or pasted file: images are shrunk to at most 1600 px, text files read as text. */
+export async function readAttachment(file: File, id: string): Promise<Attachment> {
+  if (file.type.startsWith("image/")) {
+    const data = await shrinkImage(file, 1600, 0.85);
+    return { id, kind: "image", name: file.name || "image.jpg", size: Math.round((data.length * 3) / 4), data };
+  }
+  if (file.size > 400_000) throw new Error(`${file.name} is too large (max 400 KB for text files).`);
+  const text = await file.text();
+  if (/\u0000/.test(text.slice(0, 4000))) throw new Error(`${file.name} doesn't look like a text file.`);
+  return { id, kind: "text", name: file.name, size: file.size, data: text };
+}
+
+async function shrinkImage(file: File, max: number, quality: number): Promise<string> {
+  const bitmap = await createImageBitmap(file);
+  const scale = Math.min(1, max / Math.max(bitmap.width, bitmap.height));
+  const w = Math.max(1, Math.round(bitmap.width * scale));
+  const h = Math.max(1, Math.round(bitmap.height * scale));
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext("2d")!;
+  ctx.drawImage(bitmap, 0, 0, w, h);
+  bitmap.close();
+  const png = file.type === "image/png" && w * h < 600_000;
+  return canvas.toDataURL(png ? "image/png" : "image/jpeg", quality);
 }

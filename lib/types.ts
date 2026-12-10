@@ -1,94 +1,98 @@
-import type { TierRequest } from "./classify";
+import type { ProviderId } from "./catalog";
+import type { Source } from "./stream";
 
-export type ModelTier = TierRequest;
 export type Role = "user" | "assistant";
+
+export type Attachment = {
+  id: string;
+  kind: "image" | "text";
+  name: string;
+  size: number;
+  /** A data URL for images, the file's text for text files. */
+  data: string;
+};
 
 export type ReplyMeta = {
   model?: string;
+  provider?: string;
   tier?: string;
   reason?: string;
-  key?: "own" | "server";
   firstTokenMs?: number;
   totalMs?: number;
-  tokens?: number;
-  tokensEstimated?: boolean;
+  outTokens?: number;
+  reasoningMs?: number;
 };
 
 export type Message = {
   id: string;
+  parentId: string | null;
   role: Role;
   content: string;
   createdAt: number;
-  error?: boolean;
-  stopped?: boolean;
   reasoning?: string;
-  attachments?: string[];
+  attachments?: Attachment[];
+  sources?: Source[];
+  /** The model key this reply was asked of (auto or provider:id). */
+  model?: string;
   meta?: ReplyMeta;
+  error?: string;
+  stopped?: boolean;
 };
 
 export type Chat = {
   id: string;
   title: string;
-  messages: Message[];
+  /** Every message, as a tree: edits and regenerations are siblings. */
+  messages: Record<string, Message>;
+  /** The message at the end of the branch on screen. */
+  leafId: string | null;
   createdAt: number;
   updatedAt: number;
-  model: ModelTier;
-  pinned?: boolean;
-  archived?: boolean;
+  model: string;
   projectId?: string;
+  pinned?: boolean;
 };
-
-export type Memory = { id: string; text: string; createdAt: number };
 
 export type Project = {
   id: string;
   name: string;
-  description: string;
   instructions: string;
   color: string;
+  files: Attachment[];
   createdAt: number;
 };
 
-export type FileItem = {
-  id: string;
-  name: string;
-  size: number;
-  content: string;
-  createdAt: number;
-};
+export type Theme = "system" | "dark" | "light";
 
 export type Settings = {
-  apiKey: string;
-  defaultTier: ModelTier;
+  theme: Theme;
+  defaultModel: string;
   thinking: boolean;
-  showReasoning: boolean;
-  temperature: number | null;
-  memoryEnabled: boolean;
   sendWith: "enter" | "ctrl-enter";
-  displayName: string;
+  /** Shown to every model as "about the user and how to answer". */
+  instructions: string;
+  keys: Partial<Record<ProviderId, string>>;
+  searchProvider: "tavily" | "brave";
+  searchKey: string;
 };
 
 export type Workspace = {
-  version: 3;
+  version: 4;
   chats: Chat[];
-  memories: Memory[];
   projects: Project[];
-  files: FileItem[];
   settings: Settings;
-  activeId: string;
+  activeId: string | null;
 };
-
-export type Tab = "chat" | "projects" | "memory" | "files" | "settings";
 
 export const DEFAULT_SETTINGS: Settings = {
-  apiKey: "",
-  defaultTier: "auto",
+  theme: "dark",
+  defaultModel: "auto",
   thinking: false,
-  showReasoning: true,
-  temperature: null,
-  memoryEnabled: true,
   sendWith: "enter",
-  displayName: "",
+  instructions: "",
+  keys: {},
+  searchProvider: "tavily",
+  searchKey: "",
 };
 
-export const PROJECT_COLORS = ["#7dd3fc", "#86efac", "#fcd34d", "#f9a8d4", "#c4b5fd", "#fca5a5"];
+export const PROJECT_COLORS = ["#7dd3a8", "#f0b86e", "#9db0ff", "#e9a3c9", "#c4b5fd", "#7cc7d9"];

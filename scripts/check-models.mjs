@@ -80,7 +80,5 @@ if (!working.length) {
 // Fastest models go to Light; the rest are offered for Medium and Heavy in speed order.
 working.sort((a, b) => a.ms - b.ms);
 const ids = working.map((w) => w.model);
-console.log(`\n${ids.length} model(s) work with your key. Suggested .env.local lines (edit to taste):\n`);
-console.log(`KORE_LIGHT_MODELS=${ids.slice(0, 3).join(",")}`);
-console.log(`KORE_MEDIUM_MODELS=${ids.slice(0, 4).join(",")}`);
-console.log(`KORE_HEAVY_MODELS=${ids.slice(-4).reverse().join(",")}`);
+console.log(`\n${ids.length} model(s) work with your key. KoreAI finds these on its own and hides the ones that fail,`);
+console.log("so there is nothing to configure. To add names and tags for a new model, edit KNOWN_NVIDIA in lib/catalog.ts.");

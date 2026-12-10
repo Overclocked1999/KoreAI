@@ -1,8 +1,8 @@
 {
   "name": "koreai",
-  "version": "0.4.0",
+  "version": "1.0.0",
   "private": true,
-  "description": "KoreAI: real-time streaming AI workspace with automatic model routing on the NVIDIA Inference API",
+  "description": "KoreAI: a fast, private AI chat workspace with live models from NVIDIA and your own keys, artifacts, projects and web search",
   "scripts": {
     "dev": "next dev",
     "build": "next build",
@@ -23,7 +23,6 @@
     "remark-gfm": "^4.0.1"
   },
   "devDependencies": {
-    "@netlify/plugin-nextjs": "^5.16.11",
     "@types/node": "^22.20.7",
     "@types/react": "^19",
     "@types/react-dom": "^19",

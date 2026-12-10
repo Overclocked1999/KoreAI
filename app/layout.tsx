@@ -4,19 +4,23 @@ import { GeistMono } from "geist/font/mono";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "KoreAI — streaming AI workspace",
-  description: "Real-time AI chat workspace with automatic model routing across the NVIDIA Inference API.",
+  title: "KoreAI",
+  description: "A fast, private AI chat workspace: live models from NVIDIA and your own keys, artifacts, projects and web search.",
   applicationName: "KoreAI",
 };
 
 export const viewport: Viewport = {
-  themeColor: "#0b0d0f",
-  colorScheme: "dark",
+  themeColor: "#0f1115",
 };
+
+const themeScript = `try{var t=localStorage.getItem("koreai.theme");if(t==="light"||(t==="system"&&!matchMedia("(prefers-color-scheme: dark)").matches))document.documentElement.dataset.theme="light";else document.documentElement.dataset.theme="dark"}catch(e){document.documentElement.dataset.theme="dark"}`;
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return (
-    <html lang="en" className={`${GeistSans.variable} ${GeistMono.variable}`}>
+    <html lang="en" data-theme="dark" className={`${GeistSans.variable} ${GeistMono.variable}`} suppressHydrationWarning>
+      <head>
+        <script dangerouslySetInnerHTML={{ __html: themeScript }} />
+      </head>
       <body>{children}</body>
     </html>
   );
